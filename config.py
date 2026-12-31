@@ -16,6 +16,8 @@ LM_STUDIO_MODEL = os.getenv("LM_STUDIO_MODEL", "local-model")
 SPEEXX_EMAIL = os.getenv("SPEEXX_EMAIL", "")
 SPEEXX_PASSWORD = os.getenv("SPEEXX_PASSWORD", "")
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "lm-studio")
+# Start the bundled antigravity_Proxy automatically. Set to false when using another AI server.
+AUTO_START_PROXY = os.getenv("AUTO_START_PROXY", "true").lower() == "true"
 
 # Browser & Human-like Pacing Settings
 HEADLESS = os.getenv("HEADLESS", "false").lower() == "true"

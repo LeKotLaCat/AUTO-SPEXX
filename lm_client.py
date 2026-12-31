@@ -1,8 +1,9 @@
+import base64
 import json
 import re
 import logging
 import requests
-from openai import OpenAI
+from datetime import datetime, timedelta
 import config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -17,42 +18,169 @@ def _norm(text: str) -> str:
     t = (text or "").replace("’", "'").replace("‘", "'")
     return " ".join(t.split()).strip().lower()
 
+
+def _unwrap(text: str) -> str:
+    """
+    Removes the markdown and quotes a model puts AROUND an answer. An apostrophe that belongs to
+    the answer stays: contractions like 's and 've are real word bank entries.
+    """
+    t = (text or "").strip()
+    while True:
+        inner = t.strip('*"` ')
+        if len(inner) > 2 and inner[0] in "'‘" and inner[-1] in "'’":
+            inner = inner[1:-1].strip()
+        if inner == t:
+            return t
+        t = inner
+
+
+def _openai_content(content):
+    """Converts Anthropic content blocks (text and base64 images) to the OpenAI format."""
+    if isinstance(content, str):
+        return content
+    return [
+        {"type": "image_url", "image_url": {"url": f"data:{b['source']['media_type']};base64,{b['source']['data']}"}}
+        if b["type"] == "image" else b
+        for b in content
+    ]
+
+
+class QuotaExhausted(BaseException):
+    """
+    The AI quota is used up, so no question can be answered until it resets. Based on BaseException,
+    like KeyboardInterrupt, so the "except Exception" blocks of the solvers cannot swallow it.
+    """
+    def __init__(self, error_text: str = ""):
+        self.resets_at = None  # Local time, or None if the error does not say
+        wait = re.search(r"resets?\s+(?:in|after)\s+((?:\d+(?:\.\d+)?\s*[dhms]\s*)+)", error_text, re.I)
+        if wait:
+            units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+            seconds = sum(float(n) * units[u.lower()] for n, u in re.findall(r"([\d.]+)\s*([dhms])", wait.group(1), re.I))
+            self.resets_at = datetime.now() + timedelta(seconds=seconds)
+            minutes = int(-(-seconds // 60))
+            # Rounded up to the next full minute, so the quota is really back at the time shown
+            clock = (self.resets_at + timedelta(seconds=59)).strftime("%H:%M น. วันที่ %d/%m/%Y")
+            left = f"{minutes // 60} ชม. {minutes % 60} นาที" if minutes >= 60 else f"{minutes} นาที"
+            message = f"โควตา AI หมดแล้ว (429) จะกลับมาใช้ได้ประมาณ {clock} (อีก {left})"
+        else:
+            message = "โควตา AI หมดแล้ว (429) ระบบไม่ได้แจ้งเวลาที่โควตากลับมา รอสักครู่แล้วลองใหม่"
+        super().__init__(message)
+
+
 class LMStudioClient:
     def __init__(self, base_url: str = config.LM_STUDIO_URL, model: str = config.LM_STUDIO_MODEL):
         self.base_url = base_url.rstrip('/')
         self.model = model
-        self.client = OpenAI(base_url=self.base_url, api_key=config.PROXY_API_KEY, max_retries=2, timeout=120.0)
+        self._endpoint = None  # "chat/completions" or "messages", once the server has accepted one
+
+    def _post(self, messages: list, temperature: float, max_tokens: int):
+        """
+        Sends one request in the format the server supports: OpenAI /chat/completions (the bundled
+        proxy, LM Studio) or, if that endpoint does not exist, Anthropic /messages.
+        messages use Anthropic content blocks. Returns (endpoint, response).
+        """
+        base = self.base_url if self.base_url.endswith("/v1") else f"{self.base_url}/v1"
+        payload = {"model": self.model, "temperature": temperature, "max_tokens": max_tokens}
+        for endpoint in [self._endpoint] if self._endpoint else ["chat/completions", "messages"]:
+            if endpoint == "messages":
+                headers = {"x-api-key": config.PROXY_API_KEY, "anthropic-version": "2023-06-01"}
+                body = {**payload, "messages": [msg for msg in messages if msg["role"] != "system"]}
+                system = "\n\n".join(msg["content"].strip() for msg in messages if msg["role"] == "system")
+                if system:
+                    body["system"] = system
+            else:
+                headers = {"Authorization": f"Bearer {config.PROXY_API_KEY}"}
+                body = {**payload, "messages": [{**msg, "content": _openai_content(msg["content"])} for msg in messages]}
+            resp = requests.post(f"{base}/{endpoint}", headers=headers, json=body, timeout=60.0)
+            if resp.status_code not in (404, 405):
+                self._endpoint = endpoint
+                break
+            logger.info(f"AI Proxy has no usable /{endpoint} endpoint: {resp.status_code} - {resp.text[:200]}")
+        return endpoint, resp
 
     def _chat(self, messages: list, temperature: float = 0.1, max_tokens: int = 8192, retries: int = 0) -> str:
         """
-        Single entry point for LM Studio chat calls, with empty-response handling.
-        Uses a generous 8192 max_tokens budget so local reasoning models have full headroom.
+        Single entry point for AI chat calls, with empty-response handling.
         """
         for attempt in range(retries + 1):
             try:
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout=60.0
-                )
-                msg = response.choices[0].message
-                raw = (msg.content or "").strip()
+                endpoint, resp = self._post(messages, temperature, max_tokens)
+                if resp.status_code == 429 or (
+                    resp.status_code >= 400 and re.search(r"RESOURCE_EXHAUSTED|\b429\b|quota", resp.text, re.I)
+                ):
+                    logger.error(f"AI quota exhausted: Error code: {resp.status_code} - {resp.text[:500]}")
+                    raise QuotaExhausted(resp.text)
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Error code: {resp.status_code} - {resp.text}")
+                data = resp.json()
+                if endpoint == "messages":
+                    blocks = data.get("content") or []
+                    raw = "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+                    reasoning = "\n".join(b.get("thinking", "") for b in blocks if b.get("type") == "thinking")
+                else:
+                    msg = data["choices"][0]["message"]
+                    raw = (msg.get("content") or "").strip()
+                    reasoning = msg.get("reasoning_content") or ""
                 if not raw:
-                    raw = (getattr(msg, "reasoning_content", None) or "").strip()
+                    raw = reasoning.strip()
                     if raw:
-                        logger.info("LM Studio returned empty content; recovered answer from reasoning_content.")
+                        logger.info("AI Proxy returned empty text; recovered answer from its reasoning.")
                 if raw:
                     return raw
                 logger.warning(
-                    f"LM Studio returned an EMPTY response (attempt {attempt+1}/{retries+1}). "
+                    f"AI Proxy returned an EMPTY response (attempt {attempt+1}/{retries+1}). "
                     f"If this repeats, the loaded model may need a higher max_tokens or may be "
                     f"emitting only reasoning tokens."
                 )
             except Exception as e:
-                logger.error(f"LM Studio request failed (attempt {attempt+1}/{retries+1}): {e}")
+                logger.error(f"AI Proxy request failed (attempt {attempt+1}/{retries+1}): {e}")
         return ""
+
+    def solve_picture_choice(self, labels: list, images: list) -> list:
+        """
+        Matches each label to one picture (PNG bytes).
+        Returns one picture index per label, or None where the model gave no usable answer.
+        """
+        content = []
+        for i, png in enumerate(images, 1):
+            content.append({"type": "text", "text": f"Picture {i}:"})
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()},
+            })
+        label_list = "\n".join(f"{i}. {label}" for i, label in enumerate(labels, 1))
+        content.append({"type": "text", "text": (
+            f"Match each label to the picture that shows it. Use each picture at most once.\n\nLabels:\n{label_list}\n\n"
+            'Reply with JSON only, mapping label number to picture number, e.g. {"1": 3, "2": 1}'
+        )})
+        raw = self._chat([{"role": "user", "content": content}], retries=1)
+        logger.info(f"AI Proxy solve_picture_choice Raw Response: {raw}")
+        pairs = {int(a): int(b) for a, b in re.findall(r'"?(\d+)"?\s*:\s*"?(\d+)', raw)}
+        picks = [pairs.get(i) for i in range(1, len(labels) + 1)]
+        return [p - 1 if p and p <= len(images) else None for p in picks]
+
+    def solve_picture_checkboxes(self, question: str, images: list, context: str = "", history: list = ()) -> list:
+        """
+        Picks every picture (PNG bytes) that answers the question. history holds the (picked, score)
+        pairs of earlier rounds. Returns sorted picture indices, [] if there is no usable answer.
+        """
+        content = []
+        for i, png in enumerate(images, 1):
+            content.append({"type": "text", "text": f"Picture {i}:"})
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(png).decode()},
+            })
+        tried = "".join(f"\nAlready tried: {[i + 1 for i in picked]} scored only {score}%." for picked, score in history)
+        content.append({"type": "text", "text": (
+            f"Context:\n{context[:4000]}\n\nTask: {question}\nSeveral pictures can be right.{tried}\n\n"
+            "Reply with a JSON list of the right picture numbers only, e.g. [1, 3]"
+        )})
+        raw = self._chat([{"role": "user", "content": content}], retries=1)
+        logger.info(f"AI Proxy solve_picture_checkboxes Raw Response: {raw}")
+        lists = re.findall(r"\[([\d,\s]+)\]", raw)
+        numbers = {int(n) for n in re.findall(r"\d+", lists[-1])} if lists else set()
+        return sorted(n - 1 for n in numbers if 1 <= n <= len(images))
 
     def test_connection(self) -> bool:
         """Checks if AI Proxy / Gemini server is running and accessible."""
@@ -200,12 +328,13 @@ class LMStudioClient:
                 clean_line = line.strip()
                 if not clean_line:
                     continue
-                match = re.search(r'^\d+[\.\:\)]\s*([a-zA-Z\s]+)', clean_line)
+                match = re.search(r'^\d+[\.\:\)]\s*(["*`]*[a-zA-Z\'’\-\s]+)', clean_line)
                 if match:
-                    words.append(match.group(1).strip())
+                    words.append(_unwrap(match.group(1)))
                 elif not clean_line.startswith('{') and not clean_line.startswith('}'):
                     # Strip any bullet points or quotes
-                    word_clean = re.sub(r'^[\-\*\•\d\.\:\)]\s*', '', clean_line).strip(' "\'').strip()
+                    word_clean = re.sub(r'^[\-\*\•\d\.\:\)]\s*', '', clean_line)
+                    word_clean = _unwrap(word_clean)
                     if word_clean:
                         words.append(word_clean)
             return words
@@ -262,7 +391,7 @@ class LMStudioClient:
             except Exception:
                 pass
 
-        lines = [l.strip().strip('*"\'').strip() for l in raw.splitlines() if l.strip()]
+        lines = [_unwrap(l) for l in raw.splitlines() if l.strip()]
 
         if options:
             # The answer MUST be one of the offered options. Reasoning models dump their
@@ -354,13 +483,17 @@ class LMStudioClient:
         # Later lines win, since the real answer block comes after the reasoning.
         answers = [""] * num_blanks
         bank_lower = {_norm(w): w for w in word_bank}
+        # The model may also leave the apostrophe out: accept "ve" for "'ve" if only one entry fits
+        bare_words = {}
+        for norm_word in bank_lower:
+            bare_words.setdefault(norm_word.strip("'"), []).append(norm_word)
         rejected = []
         for line in raw.splitlines():
             m = re.match(r'^\s*\(?(\d+)[\.\:\)]\s*(.+?)\s*$', line.strip())
             if not m:
                 continue
             idx = int(m.group(1)) - 1
-            val = m.group(2).strip().strip('*"\'').strip()
+            val = _unwrap(m.group(2))
             if not (0 <= idx < num_blanks):
                 continue
             # Match against the word bank ONLY -- there is deliberately no "must be a
@@ -368,6 +501,8 @@ class LMStudioClient:
             # "wouldn't leave" / "didn't rain", and rejecting anything with a space threw
             # those away. An exact bank match already excludes chain-of-thought prose.
             key = _norm(val)
+            if key not in bank_lower and len(bare_words.get(key.strip("'"), [])) == 1:
+                key = bare_words[key.strip("'")][0]
             if key in bank_lower:
                 answers[idx] = bank_lower[key]
             elif key in ['[empty]', 'empty', 'none', '-', 'no article', 'blank', '']:
@@ -441,7 +576,7 @@ class LMStudioClient:
             if not m:
                 continue
             idx = int(m.group(1)) - 1
-            val = m.group(2).strip().strip('*"\'').strip()
+            val = _unwrap(m.group(2))
             if not (0 <= idx < num_gaps):
                 continue
             
@@ -515,7 +650,7 @@ class LMStudioClient:
                 parsed_list = json.loads(ans_match.group(1))
                 if isinstance(parsed_list, list):
                     for item in parsed_list:
-                        clean_item = str(item).strip().strip('*"\'')
+                        clean_item = _unwrap(str(item))
                         val = _norm(clean_item)
                         hit = by_norm.get(val)
                         if not hit:
@@ -535,9 +670,8 @@ class LMStudioClient:
             for line in raw.splitlines():
                 if "incorrect" in line.lower() or "not correct" in line.lower() or "false" in line.lower() or "wrong" in line.lower():
                     continue
-                clean_l = line.strip().lstrip('-*•').strip().strip('*"\'')
-                val = _norm(clean_l)
-                val = re.sub(r'^\d+[\.\:\)]\s*', '', val)
+                clean_l = re.sub(r'^\d+[\.\:\)]\s*', '', line.strip().lstrip('-*•').strip())
+                val = _norm(_unwrap(clean_l))
                 if not val:
                     continue
                 hit = by_norm.get(val)
@@ -643,10 +777,10 @@ class LMStudioClient:
             m = re.match(r'^\s*\(?(\d+)[\.\:\)]\s*(.+?)\s*$', line_str)
             if m:
                 idx = int(m.group(1)) - 1
-                raw_val = m.group(2).strip().strip('*"\'')
+                raw_val = _unwrap(m.group(2))
             else:
                 idx = line_idx
-                raw_val = line_str.lstrip('-*•').strip().strip('*"\'')
+                raw_val = _unwrap(line_str.lstrip('-*•'))
 
             if not (0 <= idx < len(prompts)):
                 continue
@@ -965,7 +1099,7 @@ class LMStudioClient:
             if not line:
                 continue
             line = re.sub(r'^\d+[\.\)\:\-]\s*', '', line).strip()
-            line = line.strip('"\'')
+            line = _unwrap(line)
             if line:
                 answers.append(line)
 
@@ -1057,7 +1191,7 @@ class LMStudioClient:
                 m = re.match(r'^\s*\(?(\d+)[\.\:\)]\s*(.+)', line.strip())
                 if m:
                     idx = int(m.group(1)) - 1
-                    val = m.group(2).strip().strip('*"\'').strip()
+                    val = _unwrap(m.group(2))
                     if 0 <= idx < num_items:
                         results[idx] = val
 
@@ -1175,14 +1309,14 @@ class LMStudioClient:
             if m:
                 res = json.loads(m.group(0))
                 if isinstance(res, list):
-                    targets = [str(w).strip().strip('"\'') for w in res if str(w).strip()]
+                    targets = [_unwrap(str(w)) for w in res if str(w).strip()]
         except Exception as e:
             logger.warning(f"JSON parsing failed in solve_mark_text: {e}")
 
         if not targets:
             # Fallback: parse lines
             for line in raw.splitlines():
-                clean_l = line.strip().strip('-*•0123456789. "[]\'').strip()
+                clean_l = _unwrap(line.strip().strip('-*•0123456789. "[]'))
                 if clean_l and len(clean_l) < 50:
                     targets.append(clean_l)
 

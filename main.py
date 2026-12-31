@@ -1,5 +1,6 @@
 import sys
 import time
+import os
 import logging
 from logging_setup import setup_logging
 
@@ -7,7 +8,7 @@ from logging_setup import setup_logging
 LOG_FILE = setup_logging()
 
 import config
-from lm_client import LMStudioClient
+from lm_client import LMStudioClient, QuotaExhausted
 from browser import SpeexxBrowser
 from speexx_solver import SpeexxSolver
 
@@ -144,7 +145,8 @@ def ensure_proxy_running():
 
 def main():
     print_banner()
-    ensure_proxy_running()
+    if config.AUTO_START_PROXY:
+        ensure_proxy_running()
     lm_client = LMStudioClient()
     browser = None
     solver = None
@@ -192,13 +194,16 @@ def main():
             if lm_client.test_connection():
                 print("[SUCCESS] AI Proxy is running and ready!")
                 print("Testing sample English grammar question...")
-                res = lm_client.solve_exercise(
-                    question_text="They ______ to the library yesterday afternoon.",
-                    options=["go", "went", "going", "gone"],
-                    context="Past simple tense test"
-                )
-                print(f"AI Selected Answer : {res.get('answer')}")
-                print(f"AI Explanation     : {res.get('explanation')}")
+                try:
+                    res = lm_client.solve_exercise(
+                        question_text="They ______ to the library yesterday afternoon.",
+                        options=["go", "went", "going", "gone"],
+                        context="Past simple tense test"
+                    )
+                    print(f"AI Selected Answer : {res.get('answer')}")
+                    print(f"AI Explanation     : {res.get('explanation')}")
+                except QuotaExhausted as e:
+                    print(f"\n[QUOTA] ⛔ {e}")
             else:
                 print("[ERROR] Cannot connect to AI Proxy. Make sure proxy is running (start_proxy.bat).")
                 print("Run start_proxy.bat to start the Antigravity Proxy server first.")
@@ -239,6 +244,9 @@ def main():
                     print("\n[ALERT] Reached maximum attempts (5). Skipped/advanced to next exercise.")
             except KeyboardInterrupt:
                 print("\n[PAUSED] Exercise solving stopped immediately by user (Ctrl+C).")
+            except QuotaExhausted as e:
+                logger.error(f"[QUOTA] {e}")
+                print(f"\n[QUOTA] ⛔ หยุดทำข้อนี้แล้ว: {e}")
             except Exception as e:
                 logger.exception(f"Error during step execution: {e}")
 
@@ -259,6 +267,10 @@ def main():
                         time.sleep(3.0)
             except KeyboardInterrupt:
                 print("\nAuto-solver paused by user.")
+            except QuotaExhausted as e:
+                logger.error(f"[QUOTA] Auto-solver stopped at step #{count}: {e}")
+                print(f"\n[QUOTA] ⛔ หยุดเมนู 4 แล้ว: {e}")
+                print("เมื่อโควตากลับมา เลือกเมนู 4 อีกครั้งเพื่อทำต่อจากหน้าที่เปิดค้างไว้")
             except Exception as e:
                 logger.exception(f"Error during continuous auto-solver loop: {e}")
 
