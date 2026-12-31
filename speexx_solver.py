@@ -1,8 +1,12 @@
+import itertools
 import time
 import random
 import logging
+import math
 import re
 import json
+from itertools import permutations
+from urllib.parse import urlsplit
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from browser import SpeexxBrowser
@@ -11,6 +15,211 @@ import config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("SpeexxSolver")
+
+PACKET_PATH = re.compile(r"/[a-z]+-packet/")  # /standard-packet/, /pronunciation-packet/
+
+
+def _is_packet_url(url: str) -> bool:
+    """True inside a packet. Only the path counts: ?goBackTo=... may name a packet on any page."""
+    return bool(PACKET_PATH.search(urlsplit(url or "").path))
+
+
+def _choose_assignment(targets: list, candidates: list, guess: dict, history: list) -> dict:
+    """
+    Picks a {target: candidate} assignment that agrees with every past result, and otherwise
+    stays as close as possible to the AI's guess. There may be more candidates than targets.
+
+    history holds (assignment, score, right) per round. "right" is the set of targets Speexx marked
+    green, or None if the marks were unreadable. Then the total still narrows it down: 25% on
+    4 pictures means exactly one of them was right.
+    """
+    solved = next((past for past, score, _ in history if score == 100), None)
+    if solved:
+        return solved
+
+    # The latest readable marks decide what stays in place
+    locked = next(({t: past[t] for t in right} for past, _, right in reversed(history) if right is not None), {})
+    free = [t for t in targets if t not in locked]
+    pool = list(candidates)
+    for candidate in locked.values():
+        pool.remove(candidate)
+
+    def proposals():
+        if math.perm(len(pool), len(free)) <= 50000:
+            yield from permutations(pool, len(free))
+            return
+        # Too many to list: the guess and everything within two swaps of it
+        spare = list(pool)
+        order = []
+        for t in free:
+            pick = guess.get(t) if guess.get(t) in spare else None
+            order.append(pick)
+            if pick is not None:
+                spare.remove(pick)
+        order = [spare.pop(0) if pick is None else pick for pick in order] + spare
+        swaps = [(a, b) for a in range(len(free)) for b in range(a + 1, len(order))]
+        yield order
+        for first in swaps:
+            for second in swaps:
+                trial = list(order)
+                for a, b in (first, second):
+                    trial[a], trial[b] = trial[b], trial[a]
+                yield trial
+                if second == first:
+                    break
+
+    def conflicts(assignment: dict) -> int:
+        total = 0
+        for past, score, right in history:
+            same = {t for t in targets if assignment[t] == past[t]}
+            if right is not None:
+                total += len(same ^ right)
+            elif score is not None:
+                total += abs(len(same) - round(score * len(targets) / 100))
+        return total
+
+    best, best_rank = {}, None
+    for combo in proposals():
+        assignment = {**locked, **dict(zip(free, combo))}
+        untried = all(assignment != past for past, _, _ in history)
+        rank = (
+            untried,
+            -conflicts(assignment),
+            sum(assignment[t] == guess.get(t) for t in targets),
+            sum(c in guess.values() for c in assignment.values()),  # leave out what the AI left out
+        )
+        if best_rank is None or rank > best_rank:
+            best, best_rank = assignment, rank
+    return best
+
+
+def _right_targets_from_marks(marks: list, before: list, targets: list, score: int):
+    """
+    Turns slot marks into the set of right targets, or None if they do not add up to the score.
+    Colors that were there before Correction are part of the design and do not count.
+    """
+    expected = round(score * len(targets) / 100)
+    if expected == 0:
+        return set()
+    if len(marks) != len(targets):
+        return None
+    if len(before) == len(marks):
+        marks = ["" if mark == old else mark for mark, old in zip(marks, before)]
+    greens = {t for t, mark in zip(targets, marks) if mark == "green"}
+    not_red = {t for t, mark in zip(targets, marks) if mark != "red"}
+    if len(greens) == expected:
+        return greens
+    if len(not_red) == expected:
+        return not_red
+    return None
+
+
+def _missing_words(row_text: str, transcript: str):
+    """
+    Finds what was said in each ___ of a printed sentence: "What ___ we ___ ?" with
+    "What should we do?" gives ["should", "do"]. Returns None unless all printed words match.
+    """
+    def words(text: str) -> list:
+        return list(re.finditer(r"[^\W_]+(?:['’-][^\W_]+)*", text))
+
+    def norm(match) -> str:
+        return match.group().lower().replace("’", "'")
+
+    printed = [[norm(w) for w in words(part)] for part in row_text.split("___")]
+    spoken = words(transcript)
+    said = [norm(w) for w in spoken]
+    if len(printed) < 2 or not any(printed) or said[:len(printed[0])] != printed[0]:
+        return None
+
+    def fill(k: int, pos: int):
+        """Spoken word ranges of the blanks from printed[k] on, where blank k starts at word pos."""
+        part, last = printed[k], k == len(printed) - 1
+        for start in range(pos + 1, len(said) - len(part) + 1):
+            end = start + len(part)
+            if said[start:end] != part or (last and end != len(said)):
+                continue
+            if re.search(r"[.?!]\s", transcript[spoken[pos].start():spoken[start - 1].end()]):
+                break  # one blank never runs over the end of a sentence
+            rest = [] if last else fill(k + 1, end)
+            if rest is not None:
+                return [(pos, start)] + rest
+        return None
+
+    ranges = fill(1, len(printed[0]))
+    return ranges and [transcript[spoken[a].start():spoken[z - 1].end()] for a, z in ranges]
+
+
+def _options_offered(answers: list, option_lists: list) -> bool:
+    """True if every prepared answer is really one of the options of its own question."""
+    def norm(text: str) -> str:
+        return " ".join(re.sub(r"[^a-z0-9]", " ", text.lower().replace("’", "'")).split())
+
+    return len(answers) == len(option_lists) and all(
+        {norm(a) for a in wanted} <= {norm(o) for o in options}
+        for wanted, options in zip(answers, option_lists)
+    )
+
+
+def _choose_options(option_lists: list, guess: list, history: list) -> list:
+    """
+    One option per question: the combination closest to guess that fits the score of every earlier
+    round. history holds (answers, score) pairs, where score is the percentage of right answers.
+    """
+    if not history or math.prod(len(options) for options in option_lists) > 200000:
+        return guess
+    tried = [answers for answers, _ in history]
+
+    def same(a, b) -> int:
+        return sum(x == y for x, y in zip(a, b))
+
+    fitting = [
+        combo for combo in map(list, itertools.product(*option_lists))
+        if combo not in tried
+        and all(abs(100 * same(combo, answers) / len(combo) - score) <= 1 for answers, score in history)
+    ]
+    return max(fitting, key=lambda combo: same(combo, guess), default=guess)
+
+
+def _answers_from_audio(text_inputs: list, clips: list) -> list:
+    """
+    Answers for typed blanks whose sentence is spoken in one of the clips, "" for the others.
+    clips has one transcript per speaker ("" if it failed). Every spoken sentence is used only
+    once, because two printed sentences may look the same: "What ___ we ___ ?"
+    """
+    answers = [""] * len(text_inputs)
+    by_row = {}
+    for idx, item in enumerate(text_inputs):
+        by_row.setdefault(item.get("row", idx), []).append(idx)
+    rows = list(by_row.values())
+
+    # Each clip as a whole, then its single sentences (one clip may hold a whole dialogue)
+    pieces = []
+    for clip in clips:
+        sentences = [part for part in re.split(r"(?<=[.?!])\s+", clip) if part]
+        pieces.append([clip] + (sentences if len(sentences) > 1 else []))
+    used = set()
+
+    def match(indices: list, clip_numbers) -> bool:
+        text = text_inputs[indices[0]].get("row_text", "")
+        for variant in (text, re.sub(r"\([^)]*\)", " ", text)):  # "(cook)" is a hint, not spoken
+            for c in clip_numbers:
+                for p, piece in enumerate(pieces[c]):
+                    if (c, p) in used:
+                        continue
+                    found = _missing_words(variant, piece)
+                    if found and len(found) == len(indices):
+                        used.update({(c, p), (c, 0)} if p else {(c, q) for q in range(len(pieces[c]))})
+                        for idx, answer in zip(indices, found):
+                            answers[idx] = answer
+                        return True
+        return False
+
+    # One speaker per sentence: its own clip first, for all sentences, before trying the others
+    left = [r for r in range(len(rows)) if len(clips) != len(rows) or not match(rows[r], [r])]
+    for r in left:
+        match(rows[r], range(len(clips)))
+    return answers
+
 
 def _extract_missing_from_study_ref(ref: str, prefix: str, suffix: str) -> str:
     """
@@ -64,6 +273,12 @@ class SpeexxSolver:
         self._exercise_memory = {}
         self._last_submitted_answers = {}  # {url: {"correct_answers": {idx: word}, "wrong_answers": {idx: set(words)}}}
         self._transcriber = None  # Lazy-loaded AudioTranscriber (faster-whisper)
+        self._picture_memory = {}  # {exercise: {"guess": {target: candidate}, "history": [(assignment, score, right)]}}
+        self._table_memory = {}  # {exercise: [per column: {"guess": {row: text}, "history": [...]}]}, same layout
+        self._choice_memory = {}  # {(URL path, options): {"guess": {question: answer}, "history": [(answers, score)]}}
+        self._wrong_choices = {}  # {URL path: positions already graded wrong}, for one-answer questions
+        self._record_result = None  # Called with the score after Correction, to learn which answers were right
+        self._navigated_only = False  # Set when auto_solve_step only opened another page (nothing to submit)
         self.memory_path = Path(__file__).parent / "speexx_memory.json"
         self._load_disk_memory()
 
@@ -114,13 +329,16 @@ class SpeexxSolver:
 
         # Reset per-step audio clips to avoid leaking previous exercise transcripts
         self._last_audio_clips = []
+        self._speaker_transcripts = []
+        self._record_result = None
 
         # STEP -1: Check for Speexx Dashboard / Home screen / Packet selector
         cur_url = (page.url or "").strip()
+        url_path = urlsplit(cur_url).path
         is_dashboard = (
             cur_url.rstrip("/").endswith("/articles/10877834")
-            or ("/packet" in cur_url and "/exercise/" not in cur_url)
-            or not any(k in cur_url for k in ["/exercise/", "/exercises/", "/standard-packet/"])
+            or ("/packet" in url_path and "/exercise/" not in url_path)
+            or not (_is_packet_url(cur_url) or "/exercise/" in url_path or "/exercises/" in url_path)
         )
 
         if is_dashboard:
@@ -137,27 +355,51 @@ class SpeexxSolver:
                 'a.floating-button-reference',
                 'a.packet-component-wrapper'
             ]
-            for sel in start_selectors:
-                btn = page.locator(sel).first
-                if btn.count() > 0 and btn.is_visible():
-                    logger.info(f"🚀 [Dashboard Handler] Clicking active course button ('{sel}') to enter exercise...")
-                    try:
-                        btn.scroll_into_view_if_needed()
-                        btn.click()
-                    except Exception:
-                        pass
-                    time.sleep(3.5)
-                    try:
-                        page.wait_for_load_state("domcontentloaded", timeout=4000)
-                    except Exception:
-                        pass
-                    return True
+            # The dashboard renders after the page loads, so give its button time to appear
+            deadline = time.time() + 10
+            while True:
+                btn, found = None, ""
+                for sel in start_selectors:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        btn, found = loc, sel
+                        break
+                if btn is not None or time.time() >= deadline or page.locator(".exercise-items:visible").count() > 0:
+                    break
+                page.wait_for_timeout(500)
 
-            logger.warning("🏠 On dashboard but no 'เริ่มตอนนี้' button found. Attempting to click active step card...")
-            clicked = page.evaluate("""() => { const card = document.querySelector('.floating-button-reference, .packet-component-wrapper, [href*="standard-packet"]'); if (card) { card.click(); return true; } return false; }""")
-            if clicked:
+            if btn is not None:
+                logger.info(f"🚀 [Dashboard Handler] Clicking active course button ('{found}') to enter exercise...")
+                try:
+                    btn.scroll_into_view_if_needed()
+                    btn.click()
+                except Exception:
+                    pass
+                time.sleep(3.5)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=4000)
+                except Exception:
+                    pass
+                self._navigated_only = True
+                return True
+
+            if page.locator(".exercise-items:visible").count() == 0:
+                self._navigated_only = True  # Nothing here to answer or submit
+                if "login" in cur_url.lower():
+                    logger.info("Detected login page. Auto-logging in...")
+                    self.browser.auto_login()
+                    time.sleep(3.0)
+                    return True
+                logger.warning("🏠 On dashboard but no 'เริ่มตอนนี้' button found. Attempting to click active step card...")
+                clicked = page.evaluate("""() => { const card = document.querySelector('.floating-button-reference, .packet-component-wrapper') || Array.from(document.querySelectorAll('a[href]')).find(a => /-packet\\//.test(a.pathname)); if (card) { card.click(); return true; } return false; }""")
+                if not clicked:
+                    logger.warning("🏠 The dashboard is still empty. Reloading it instead of solving an empty page...")
+                    page.reload()
                 time.sleep(3.5)
                 return True
+
+        if "/pronunciation-packet/" in url_path:
+            return self._solve_speaking_exercise()
 
         # STEP 0: Check for Pre-Exercise Study Phase with "Start" button (staticBefore pattern)
         # In this pattern, Speexx displays the FULL COMPLETE passage with ground-truth answers before clicking Start!
@@ -274,7 +516,7 @@ class SpeexxSolver:
             page_text = f"[GRAMMAR LESSON & RULES]:\n{grammar_tip}\n\n" + page_text
             logger.info("📘 Grammar lesson attached to exercise context.")
 
-        # ROUTE 0.0: Pronunciation / Speaking Practice (Optional Exercise - Auto-Skip)
+        # ROUTE 0.0: Pronunciation / Speaking Practice
         cur_url = page.url or ""
 
         # Proceed directly to solve the exercise without premature badge reload.
@@ -286,21 +528,7 @@ class SpeexxSolver:
             or "pronunciation training" in page_text.lower()
         )
         if is_pronunciation:
-            logger.info("🎤 [Pronunciation Handler] Optional Pronunciation/Speaking exercise detected. Auto-skipping step...")
-            cont_btn = page.locator("button:has-text('Continue learning'), a:has-text('Continue learning'), .modal-footer button, button:has-text('ต่อไป')").first
-            if cont_btn.count() > 0 and cont_btn.is_visible():
-                logger.info("Clicking 'Continue learning' modal button...")
-                cont_btn.click()
-                time.sleep(1.5)
-                return True
-
-            nxt_btn = page.locator("button.next, button.nxt-exercise, button:has-text('Next'), a:has-text('Next'), .next-exercise-arrow:visible").first
-            if nxt_btn.count() > 0 and nxt_btn.is_visible():
-                nxt_btn.click()
-                time.sleep(1.0)
-            else:
-                self.click_next_or_check()
-            return True
+            return self._solve_speaking_exercise()
 
         # ROUTE 0: Video Intro Page ("Watch the video and keep on studying...")
         has_correction_btn = page.locator("button.correct, button.action-exercise-button.correct").count() > 0
@@ -314,6 +542,7 @@ class SpeexxSolver:
         )
         if is_video_intro:
             logger.info("🎬 [Video Handler] Detected Video Intro page. Clicking Next to advance...")
+            self._navigated_only = True
             nxt = page.locator("button.next, button.nxt-exercise, button:has-text('Next'), a:has-text('Next')").first
             if nxt.count() > 0 and nxt.is_visible():
                 nxt.click()
@@ -327,6 +556,17 @@ class SpeexxSolver:
         dict_keys = ["what you hear", "write down what you hear", "write what you hear", "dictation"]
         has_cloze_markers = any(k in page_text.lower() for k in ["missing words", "in the blanks", "the missing words"])
         is_dictation = (activity_type == "audio_dictation" or (dictation_items and len(dictation_items) > 0) or (any(k in page_text.lower() for k in dict_keys) and num_inputs > 0)) and not has_cloze_markers and not (choice_options and len(choice_options) > 0)
+
+        # "Listen and complete the sentences" has the same speakers and inputs, but only the missing words are typed
+        text_inputs = data.get("text_inputs", [])
+        audio_answers = _answers_from_audio(text_inputs, getattr(self, "_speaker_transcripts", []))
+        input_rows = [it.get("row") for it in text_inputs]
+        if is_dictation and (any(audio_answers) or len(set(input_rows)) < len(input_rows)):
+            logger.info("🎧 [LISTENING CLOZE] The sentences are printed. Typing only the missing words.")
+            is_dictation = False
+        elif is_dictation and self._harvested_solutions():
+            logger.info("🎧 Speexx already showed the solutions for this dictation. Using them.")
+            is_dictation = False
         if is_dictation:
             logger.info(f"Solving Speexx Audio Dictation ({len(dictation_items) or num_inputs} inputs)...")
             if self._transcriber is None:
@@ -407,82 +647,15 @@ class SpeexxSolver:
             logger.info(f"Audio dictation filled all {len(answers)} slots: {answers}")
             return True
 
-        # ROUTE 0.3: Picture Matching ("Match the words with the pictures")
-        picture_items = data.get("picture_items", [])
-        if activity_type == "picture_matching" or (picture_items and len(picture_items) > 0 and draggable_words):
-            logger.info(f"Solving Speexx Picture Matching ({len(picture_items)} pictures, {len(draggable_words)} words)...")
+        # ROUTE 0.25: Picture Choice ("Drag the pictures to the right place"): labels are fixed, pictures move
+        if speexx_type_class == "type-picture-choice":
+            return self._solve_picture_choice(drag_sentences)
 
-            cur_url = page.url or "default"
-            feedback = self._exercise_memory.get(cur_url, {})
-            correct_map = feedback.get("correct_answers", {})
-            wrong_map = feedback.get("wrong_answers", {})
-
-            if correct_map or wrong_map:
-                logger.info(f"🧠 [MEMORY ACTIVE] Picture Matching: {len(correct_map)} correct locked, {len(wrong_map)} wrong forbidden.")
-
-            ordered_words = self.lm_client.solve_picture_matching(picture_items, draggable_words, context=page_text)
-            logger.info(f"AI Initial Picture Solutions: {ordered_words}")
-
-            # 1. Lock confirmed correct slots
-            for idx_key, correct_word in correct_map.items():
-                idx = int(idx_key) if isinstance(idx_key, str) else idx_key
-                if 0 <= idx < len(ordered_words):
-                    ordered_words[idx] = correct_word
-                    logger.info(f"  [MEMORY LOCK] Slot #{idx+1} LOCKED to '{correct_word}'")
-
-            # 2. Prevent wrong words from going back to wrong slots
-            for idx_key, bad_set in wrong_map.items():
-                idx = int(idx_key) if isinstance(idx_key, str) else idx_key
-                if 0 <= idx < len(ordered_words) and idx not in correct_map:
-                    bad_lower = {w.lower().strip() for w in bad_set}
-                    if ordered_words[idx].lower().strip() in bad_lower:
-                        # Find a word not yet used and not in bad set
-                        used = set(w.lower().strip() for w in ordered_words if w)
-                        for w in draggable_words:
-                            if w.lower().strip() not in bad_lower and w.lower().strip() not in used:
-                                ordered_words[idx] = w
-                                logger.info(f"  [MEMORY SWAP] Slot #{idx+1} was wrong with {bad_set} -> swapped to '{w}'")
-                                break
-
-            # 3. Deduplicate: ensure no word appears twice (a locked correct word shouldn't also be used elsewhere)
-            used_slots = {}  # word_lower -> idx
-            for idx in range(len(ordered_words)):
-                w = ordered_words[idx].lower().strip()
-                if w in used_slots:
-                    # Duplicate! Keep the one that is locked correct, swap the other
-                    other_idx = used_slots[w]
-                    if idx in correct_map:
-                        # This slot is locked, swap the other
-                        swap_idx = other_idx
-                    else:
-                        swap_idx = idx
-                    available = [wd for wd in draggable_words if wd.lower().strip() not in {ordered_words[j].lower().strip() for j in range(len(ordered_words)) if j != swap_idx}]
-                    if available:
-                        ordered_words[swap_idx] = available[0]
-                        logger.info(f"  [DEDUP] Slot #{swap_idx+1} had duplicate '{w}' -> replaced with '{available[0]}'")
-                used_slots[ordered_words[idx].lower().strip()] = idx
-
-            logger.info(f"🎯 Final Memory-Enforced Picture Solutions: {ordered_words}")
-            self.browser.human_delay()
-
-            # Use dedicated picture-matching placement (chip-first click order)
-            placed_count = self.browser.place_all_picture_words(ordered_words)
-            logger.info(f"Picture matching: placed {placed_count}/{len(ordered_words)} words.")
-
-            if placed_count < len(ordered_words):
-                # Fallback: try the old tag+place method for any remaining
-                logger.warning(f"Only {placed_count}/{len(ordered_words)} placed by picture method, trying tag+place fallback...")
-                tagged = self.browser.tag_drop_slots()
-                for idx, word in enumerate(ordered_words):
-                    if word:
-                        self.browser.place_word_in_slot(word, idx)
-                        time.sleep(0.2)
-
-            logger.info("Picture matching step completed successfully!")
-            return True
+        # ROUTE 0.3: Picture Matching ("Drag the words to the correct pictures"): pictures are fixed, words move
+        if activity_type == "picture_matching":
+            return self._solve_picture_matching()
 
         # ROUTE 0.4: Typed Fill-in-the-Blanks (input[type='text'] with sentence templates and verb hints)
-        text_inputs = data.get("text_inputs", [])
         if activity_type == "fill_in_blanks" or (text_inputs and len(text_inputs) > 0):
             logger.info(f"Solving Speexx Typed Fill-in-the-Blanks ({len(text_inputs)} questions)...")
 
@@ -546,8 +719,8 @@ class SpeexxSolver:
                     answers = ref_answers
 
             # 2. Check if true solutions were harvested from Speexx eps-correct network response!
-            if not answers and getattr(self.browser, "last_eps_solutions", None):
-                eps_sols = self.browser.last_eps_solutions
+            eps_sols = self._harvested_solutions()
+            if not answers and eps_sols:
                 harvested = []
                 for idx, item in enumerate(text_inputs):
                     aid = item.get("answer_id", "")
@@ -557,7 +730,7 @@ class SpeexxSolver:
                 # If any blank was missed (e.g. non-consecutive #1, #2, #3, #5), map by sorted solutions
                 if any(not h for h in harvested):
                     # Gather unique string solutions sorted by key
-                    all_sols = [v for k, v in sorted(eps_sols.items(), key=lambda x: str(x[0])) if isinstance(k, str) and k.startswith("#")]
+                    all_sols = [v for k, v in sorted(eps_sols.items(), key=lambda x: int(re.sub(r"\D", "", str(x[0])) or 0)) if isinstance(k, str) and k.startswith("#")]
                     if not all_sols:
                         all_sols = [v for k, v in sorted(eps_sols.items(), key=lambda x: int(x[0]) if isinstance(x[0], int) else 999)]
                     if len(all_sols) == len(text_inputs):
@@ -573,6 +746,12 @@ class SpeexxSolver:
                     logger.info(f"🎯 [HARVESTED EPS SOLUTIONS] Using server verified solutions: {harvested}")
                     answers = harvested
 
+            # 2.5. Listening cloze: the missing words are in the audio transcript
+            if not answers and any(audio_answers):
+                logger.info(f"🎧 [LISTENING CLOZE] Heard: {audio_answers}")
+            if not answers and audio_answers and all(audio_answers):
+                answers = audio_answers
+
             # 3. Fall back to AI if no pre-defined or harvested solutions
             if not answers:
                 grammar_help = self.browser.get_grammar_help() or grammar_tip
@@ -581,6 +760,8 @@ class SpeexxSolver:
                     grammar_rules=grammar_help,
                     context=page_text
                 )
+                # What was heard beats what the AI guessed
+                answers = [heard or guess for heard, guess in zip(audio_answers, answers or [""] * len(audio_answers))]
             logger.info(f"AI Typed Answers: {answers}")
             if not any(answers):
                 logger.error("[SAFETY GUARD] AI produced no usable typed answers! Aborting.")
@@ -608,9 +789,20 @@ class SpeexxSolver:
                 g_key = o.get("group") or "default"
                 groups.setdefault(g_key, []).append(o)
 
+            # One option per item (e.g. a person with a loudspeaker) means the whole page is ONE question
+            one_per_item = len(groups) > 1 and all(len(opts) == 1 for opts in groups.values())
+            no_texts = len(groups) == 1 and len(choice_options) > 1 and not any(o.get("text") for o in choice_options)
+            if (one_per_item or no_texts) and not any(o.get("type") == "checkbox" for o in choice_options):
+                return self._solve_one_answer_choice(choice_options, page_text)
+            if len(choice_options) > 1 and not any(o.get("text") for o in choice_options):
+                return self._solve_picture_checkboxes(choice_options, page_text)
+
             logger.info(f"[DEBUG SCRAPE] Detected {len(groups)} choice group(s). Solving sequentially...")
 
             item_answers = []
+            option_lists = [[o.get("text", "") for o in opts] for opts in groups.values()]
+            one_each = not any(o.get("type") == "checkbox" for o in choice_options)
+            memory = self._choice_memory.setdefault((url_path, str(option_lists)), {"guess": {}, "history": []})
 
             # Fast-path: In other words / Does not have the same meaning (Source 719378)
             if "in other words" in page_text.lower() or "does not have the same meaning" in page_text.lower() or "does not mean the same" in page_text.lower() or "719378" in (cur_url or ""):
@@ -622,8 +814,9 @@ class SpeexxSolver:
                     ["makes up"],
                     ["I'm just not sure"]
                 ]
-                logger.info(f"🎯 [SPEEXX IN OTHER WORDS FAST DICT] 100% Match: {in_other_words_answers}")
-                item_answers = in_other_words_answers[:len(groups)]
+                if _options_offered(in_other_words_answers[:len(groups)], option_lists):
+                    logger.info(f"🎯 [SPEEXX IN OTHER WORDS FAST DICT] 100% Match: {in_other_words_answers}")
+                    item_answers = in_other_words_answers[:len(groups)]
 
             # Fast-path: There's the place I meant / Inversion (Source 609219)
             if "there's the place i meant" in page_text.lower() or "which of these sentences uses inversion" in page_text.lower() or "609219" in (cur_url or ""):
@@ -636,8 +829,9 @@ class SpeexxSolver:
                         "Here's the article you wanted me to save."
                     ]
                 ]
-                logger.info(f"🎯 [SPEEXX INVERSION CHOICES FAST DICT] 100% Match: {inversion_choices}")
-                item_answers = inversion_choices[:len(groups)]
+                if _options_offered(inversion_choices[:len(groups)], option_lists):
+                    logger.info(f"🎯 [SPEEXX INVERSION CHOICES FAST DICT] 100% Match: {inversion_choices}")
+                    item_answers = inversion_choices[:len(groups)]
 
             # Fast-path: What do you say? (Source 625058 / t-JJUgtYVgA)
             if "what do you say" in page_text.lower() or "625058" in (cur_url or ""):
@@ -648,8 +842,9 @@ class SpeexxSolver:
                     ["let's get pizza!"],
                     ["i could go for a coffee about now."]
                 ]
-                logger.info(f"🎯 [SPEEXX WHAT DO YOU SAY DICTIONARY] 100% Match: {what_do_you_say_answers}")
-                item_answers = what_do_you_say_answers[:len(groups)]
+                if _options_offered(what_do_you_say_answers[:len(groups)], option_lists):
+                    logger.info(f"🎯 [SPEEXX WHAT DO YOU SAY DICTIONARY] 100% Match: {what_do_you_say_answers}")
+                    item_answers = what_do_you_say_answers[:len(groups)]
 
             # Check if per-question audio tracks exist (e.g. loudspeaker per choice group)
             all_captured = list(getattr(self.browser, "captured_audio_urls", []))
@@ -692,15 +887,41 @@ class SpeexxSolver:
                 logger.info(f"  AI Selection for [{g_key}]: {picked}")
                 return picked
 
-            if not item_answers:
+            if not item_answers and one_each:
+                # Ask once per question. Later rounds correct the answers from the scores.
+                guess = memory["guess"]
+                for g_key, opts in groups.items():
+                    if not guess.get(g_key):
+                        guess[g_key] = _solve_group((g_key, opts))
+                item_answers = [guess[g_key] for g_key in groups]
+                if any(item_answers) and not all(item_answers):
+                    logger.error(f"[SAFETY GUARD] Only {sum(map(bool, item_answers))}/{len(groups)} questions answered. Not submitting blanks.")
+                    return False
+            elif not item_answers:
                 item_answers = [_solve_group(item) for item in groups.items()]
 
             if not any(item_answers):
                 logger.error("[SAFETY GUARD] AI selected nothing usable! Aborting.")
                 return False
 
+            if one_each and all(len(a) == 1 for a in item_answers) and _options_offered(item_answers, option_lists):
+                chosen = _choose_options(option_lists, [a[0] for a in item_answers], memory["history"])
+                if memory["history"]:
+                    logger.info(f"[CHOICE MEMORY] Earlier scores {[score for _, score in memory['history']]} -> now trying {chosen}")
+                item_answers = [[c] for c in chosen]
+
+                def record(score, passed: bool):
+                    if score is not None and not passed:
+                        memory["history"].append((chosen, score))
+
+                self._record_result = record
+
             self.browser.human_delay()
             self.browser.set_choice_options(item_answers)
+            if self.browser.count_checked_options() == 0:
+                logger.error(f"[SAFETY GUARD] No option got selected for {item_answers}. Not submitting a blank page.")
+                self._record_result = None
+                return False
             logger.info("Choice list step completed!")
             return True
 
@@ -711,80 +932,7 @@ class SpeexxSolver:
                 logger.warning("[SAFETY GUARD] No table rows extracted! Aborting.")
                 return False
 
-            prompts = [r.get("prompt", "") for r in table_rows]
-            responses = [r.get("cell_text", "") for r in table_rows]
-            logger.info(f"[DEBUG SCRAPE] table prompts: {prompts}")
-            logger.info(f"[DEBUG SCRAPE] table responses: {responses}")
-
-            cur_url = page.url or "default"
-            feedback = self._exercise_memory.get(cur_url, None)
-            if feedback:
-                logger.info(f"  [MEMORY ACTIVE] Loaded table memory: {len(feedback.get('correct_answers', {}))} correct, {len(feedback.get('wrong_answers', {}))} wrong rows.")
-
-            pairs = self.lm_client.solve_matching_table(prompts, responses, context=page_text, feedback=feedback)
-            logger.info(f"AI Table Pairings: {pairs}")
-
-            # Memory Constraint Enforcement for Scrambled Table
-            if feedback:
-                correct_map = feedback.get("correct_answers", {})
-                wrong_map = feedback.get("wrong_answers", {})
-
-                # 1. Lock confirmed correct rows
-                for r_idx, c_text in correct_map.items():
-                    if 0 <= r_idx < len(pairs):
-                        pairs[r_idx] = c_text
-
-                # 2. Manage chip pool for unique clauses
-                chip_pool = list(responses)
-                for c_text in correct_map.values():
-                    hit = next((r for r in chip_pool if r.strip().lower() == c_text.strip().lower()), None)
-                    if hit:
-                        chip_pool.remove(hit)
-
-                assigned = {}
-                # First pass: keep AI candidates that are NOT wrong and NOT duplicate
-                for r_idx in range(len(pairs)):
-                    if r_idx in correct_map:
-                        continue
-                    cand = pairs[r_idx]
-                    wrongs = {w.strip().lower() for w in wrong_map.get(r_idx, set())}
-                    if cand and cand.strip().lower() not in wrongs:
-                        hit = next((r for r in chip_pool if r.strip().lower() == cand.strip().lower()), None)
-                        if hit:
-                            chip_pool.remove(hit)
-                            assigned[r_idx] = hit
-
-                # Second pass: fill slots that were wrong or duplicate
-                for r_idx in range(len(pairs)):
-                    if r_idx in correct_map:
-                        continue
-                    if r_idx not in assigned:
-                        wrongs = {w.strip().lower() for w in wrong_map.get(r_idx, set())}
-                        cand = next((r for r in chip_pool if r.strip().lower() not in wrongs), None)
-                        if cand is None:
-                            cand = chip_pool[0] if chip_pool else pairs[r_idx]
-                        if cand in chip_pool:
-                            chip_pool.remove(cand)
-                        assigned[r_idx] = cand
-                        logger.warning(f"  [MEMORY ENFORCE] Row #{r_idx+1}: Swapped to valid clause '{cand}' (not in wrong_map)")
-
-                for r_idx, clause in assigned.items():
-                    pairs[r_idx] = clause
-
-                logger.info(f"Adjusted Table Pairings after Memory Enforcement: {pairs}")
-
-            if not any(pairs):
-                logger.error("[SAFETY GUARD] AI produced no usable pairings! Aborting.")
-                return False
-
-            self.browser.human_delay()
-
-            if not self.browser.solve_scrambled_table(pairs):
-                logger.error("[FAILURE] No rows could be reordered! Aborting.")
-                return False
-
-            logger.info("Scrambled table step completed!")
-            return True
+            return self._solve_scrambled_table(page_text)
 
         # ROUTE 0.5: Scrambled Sentence ("Put the words back in the correct order!")
         if activity_type == "scrambled_sentence" or (scrambled_sentences and len(scrambled_sentences) > 0):
@@ -1392,18 +1540,6 @@ class SpeexxSolver:
             logger.info(f"Drag & Drop step completed ({placed}/{num_blanks} blanks filled).")
             return True
 
-        # ROUTE 3: Picture Matching Grid
-        elif activity_type == "picture_matching":
-            logger.info(f"Solving Picture Matching activity...")
-            if draggable_words:
-                self.browser.human_delay()
-                for idx, word in enumerate(draggable_words):
-                    self.browser.place_word_in_slot(word, idx)
-                    time.sleep(random.uniform(0.5, 1.2))
-
-            logger.info("Picture matching step completed!")
-            return True
-
         # ROUTE 4: Multiple Choice Options
         elif choices and len(choices) > 0:
             logger.info(f"Solving Multiple Choice ({choices})...")
@@ -1498,6 +1634,7 @@ class SpeexxSolver:
                 self._transcript_cache = {}
 
             self._last_audio_clips = []
+            self._speaker_transcripts = [""] * len(target_urls)  # keeps its place if a clip fails
             transcripts = []
             for idx, url in enumerate(target_urls):
                 clip_text = ""
@@ -1525,6 +1662,7 @@ class SpeexxSolver:
 
                 if clip_text:
                     self._last_audio_clips.append(clip_text)
+                    self._speaker_transcripts[idx] = clip_text
                     transcripts.append(f"[Audio Clip #{idx+1}]: {clip_text}")
 
             logger.info(f"🎧 Stored {len(self._last_audio_clips)} transcribed audio question clips in memory.")
@@ -1614,6 +1752,12 @@ class SpeexxSolver:
 
         logger.warning("Could not find visible 'Correction' button in any frame!")
         return False
+
+    def _harvested_solutions(self) -> dict:
+        """The solutions Speexx returned for the exercise on screen, or {}. Never those of another exercise."""
+        if self.browser.last_eps_path != urlsplit(self.browser.page.url or "").path:
+            return {}
+        return self.browser.last_eps_solutions
 
     def _harvest_existing_results_into_memory(self):
         """
@@ -1735,6 +1879,352 @@ class SpeexxSolver:
             except Exception as e:
                 logger.debug(f"Notice on _harvest_existing_results_into_memory: {e}")
 
+    def _solve_one_answer_choice(self, options: list, page_text: str) -> bool:
+        """
+        One question with one right option, compared across the whole page. Options without text
+        are described by what their loudspeaker says. Options graded wrong earlier are left out.
+        """
+        texts = [o.get("text", "") for o in options]
+        if not all(texts):
+            # The last clip can arrive after the page was read
+            for _ in range(6):
+                if len(self._speaker_transcripts) >= len(options):
+                    break
+                self.browser.page.wait_for_timeout(500)
+                if len(self.browser.captured_audio_urls) > len(self._speaker_transcripts):
+                    self._transcribe_page_audio()
+            clips = self._speaker_transcripts
+            if len(clips) != len(options) or not any(clips):
+                logger.error(f"[ONE ANSWER] {len(options)} options without text but {len(clips)} audio clip(s). Aborting instead of guessing.")
+                return False
+            texts = [" ".join(filter(None, pair)) or "(audio not available)" for pair in zip(texts, clips)]
+
+        wrong = self._wrong_choices.setdefault(urlsplit(self.browser.page.url or "").path, set())
+        if len(wrong) >= len(options):
+            wrong.clear()
+        described = {f"Option {i + 1}: {text}": i for i, text in enumerate(texts) if i not in wrong}
+        logger.info(f"🎧 [ONE ANSWER] {list(described)} (already wrong: {sorted(i + 1 for i in wrong)})")
+
+        if len(described) == 1:
+            picked = list(described)
+        else:
+            picked = self.lm_client.solve_choice_list(
+                question=options[0].get("prompt") or "Mark the correct answer.",
+                options=list(described), multi=False, context=page_text
+            )
+        if not picked:
+            logger.error("[SAFETY GUARD] AI selected nothing usable! Aborting.")
+            return False
+
+        choice = described[picked[0]]
+        self.browser.human_delay()
+        if not self.browser.pick_choice_option(choice):
+            logger.error(f"[ONE ANSWER] Option {choice + 1} could not be selected. Aborting submission.")
+            return False
+        logger.info(f"✅ [ONE ANSWER] Selected option {choice + 1} of {len(options)}.")
+
+        def record(score, passed: bool):
+            if score is not None and not passed:
+                wrong.add(choice)
+
+        self._record_result = record
+        return True
+
+    def _solve_picture_checkboxes(self, options: list, page_text: str) -> bool:
+        """One question whose options are pictures, where several can be right. Asks the AI once per round."""
+        pictures = self.browser.get_option_pictures()
+        if len(pictures) != len(options):
+            logger.error(f"[PICTURE CHECKBOXES] {len(options)} options but {len(pictures)} picture(s). Aborting.")
+            return False
+
+        history = self._choice_memory.setdefault((urlsplit(self.browser.page.url or "").path, "pictures"), {"history": []})["history"]
+        question = options[0].get("prompt") or "Mark the correct answers."
+        picked = self.lm_client.solve_picture_checkboxes(question, pictures, page_text, history)
+        if not picked:
+            logger.error("[SAFETY GUARD] AI selected nothing usable! Aborting.")
+            return False
+
+        logger.info(f"🖼️ [PICTURE CHECKBOXES] Marking pictures {[i + 1 for i in picked]} of {len(options)}.")
+        self.browser.human_delay()
+        for i in range(len(options)):
+            if not self.browser.pick_choice_option(i, i in picked):
+                logger.error(f"[PICTURE CHECKBOXES] Option {i + 1} could not be set. Aborting submission.")
+                return False
+
+        def record(score, passed: bool):
+            if score is not None and not passed:
+                history.append((picked, score))
+
+        self._record_result = record
+        return True
+
+    def _solve_picture_choice(self, drag_sentences: list) -> bool:
+        """Drags each picture onto its label."""
+        labels = [" ".join(re.sub(r"___\(\d+\)", " ", s).split()) for s in drag_sentences]
+        slots = self.browser.tag_drop_slots()
+        chips = self.browser.get_picture_chips()
+        if not labels or not all(labels) or len(set(labels)) != len(labels) or slots != len(labels) or len(chips) < slots:
+            logger.error(f"[PICTURE CHOICE] Cannot match {len(chips)} picture(s) and {slots} slot(s) to labels {labels}. Aborting.")
+            return False
+
+        keys = [chip["key"] for chip in chips]
+
+        def ask_ai() -> dict:
+            picks = self.lm_client.solve_picture_choice(labels, [chip["png"] for chip in chips])
+            return {label: keys[i] for label, i in zip(labels, picks) if i is not None}
+
+        return self._place_picture_answers("PICTURE CHOICE", labels, keys, ask_ai)
+
+    def _solve_picture_matching(self) -> bool:
+        """Drags each word onto its picture."""
+        slots = self.browser.tag_drop_slots()
+        pictures = self.browser.get_slot_pictures() if slots else []
+        words = self.browser.get_word_chips()
+        if not slots or len(pictures) != slots or len(words) < slots or not all(words):
+            logger.error(
+                f"[PICTURE MATCHING] Cannot match words {words} to {len(pictures)} picture(s) "
+                f"in {slots} slot(s). Aborting. Layout: {self.browser.describe_slots()}"
+            )
+            return False
+
+        keys = [picture["key"] for picture in pictures]
+
+        def ask_ai() -> dict:
+            picks = self.lm_client.solve_picture_choice(words, [picture["png"] for picture in pictures])
+            return {keys[i]: word for word, i in zip(words, picks) if i is not None}
+
+        return self._place_picture_answers("PICTURE MATCHING", keys, words, ask_ai)
+
+    def _place_picture_answers(self, title: str, targets: list, candidates: list, ask_ai) -> bool:
+        """
+        Fills slot N (the place of targets[N]) with a chip from candidates, which are in chip order.
+        Uses the AI's guess, asked once per exercise, corrected by the results of earlier rounds.
+        """
+        exercise = (tuple(sorted(targets)), tuple(sorted(candidates)))
+        memory = self._picture_memory.setdefault(exercise, {"guess": {}, "history": []})
+        if not memory["guess"]:
+            memory["guess"] = ask_ai()
+            if not memory["guess"]:
+                logger.error(f"[{title}] The AI gave no usable answer. Aborting instead of guessing.")
+                return False
+
+        assignment = _choose_assignment(targets, candidates, memory["guess"], memory["history"])
+        names = {t.rsplit("/", 1)[-1][-40:]: c.rsplit("/", 1)[-1][-40:] for t, c in assignment.items()}
+        logger.info(f"🖼️ [{title}] Round {len(memory['history']) + 1}: {names}")
+
+        self.browser.human_delay()
+        unused = list(range(len(candidates)))
+        for slot_idx, target in enumerate(targets):
+            chip_idx = next(i for i in unused if candidates[i] == assignment[target])
+            unused.remove(chip_idx)
+            if not self.browser.place_chip_in_slot(chip_idx, slot_idx):
+                logger.error(f"[{title}] Slot #{slot_idx + 1} was not filled. Aborting submission.")
+                return False
+            time.sleep(random.uniform(0.4, 0.8))
+
+        def read_marks() -> list:
+            return self.browser.read_slot_marks(len(targets))
+
+        marks_before = read_marks()
+
+        def record(score, passed: bool):
+            right = None
+            if score is not None and not passed:
+                right = self._read_right_targets(targets, marks_before, score, read_marks, self.browser.describe_slots)
+            memory["history"].append((assignment, score, right))
+
+        self._record_result = record
+        return True
+
+    def _solve_scrambled_table(self, page_text: str) -> bool:
+        """
+        Puts every movable column of a table into the order of its fixed prompts.
+        Asks the AI once per column, then corrects it with the green/red cells of earlier rounds.
+        """
+        table = self.browser.read_table()
+        rows, headers = table["rows"], table["headers"]
+        columns = [list(column) for column in zip(*(r["cells"] for r in rows))]
+        prompts = [r["prompt"] for r in rows]
+        logger.info(f"[DEBUG SCRAPE] table headers: {headers}")
+        logger.info(f"[DEBUG SCRAPE] table prompts: {prompts}")
+        for c, column in enumerate(columns, 1):
+            logger.info(f"[DEBUG SCRAPE] table column #{c}: {column}")
+        if not rows or len({len(r["cells"]) for r in rows}) != 1 or not all(all(column) for column in columns):
+            logger.error(f"[TABLE] Unreadable table. Aborting. Layout: {self.browser.describe_table()}")
+            return False
+        titles = headers[1:] if len(headers) == len(columns) + 1 else []
+        if headers and not titles:
+            logger.warning(f"[TABLE] {len(columns)} movable column(s) do not fit the titles. Layout: {self.browser.describe_table()}")
+
+        # Rows are known by number: the fixed prompts keep their order when the page reloads
+        targets = list(range(len(rows)))
+        exercise = (tuple(prompts), tuple(tuple(sorted(column)) for column in columns))
+        memory = self._table_memory.setdefault(exercise, [{"guess": {}, "history": []} for _ in columns])
+        plan = []
+        for c, column in enumerate(columns):
+            if not memory[c]["guess"]:
+                asked = prompts
+                if len(columns) > 1:
+                    title = titles[c] if titles else f"answer column {c + 1}"
+                    asked = [f"{prompt} -> {title}" for prompt in prompts]
+                pairs = self.lm_client.solve_matching_table(asked, column, context=page_text)
+                memory[c]["guess"] = {row: text for row, text in zip(targets, pairs) if text}
+            plan.append(_choose_assignment(targets, column, memory[c]["guess"], memory[c]["history"]))
+            logger.info(f"[TABLE] Column #{c + 1}, round {len(memory[c]['history']) + 1}: {[plan[c][row] for row in targets]}")
+
+        self.browser.human_delay()
+        if not self.browser.solve_scrambled_table([[assignment[row] for row in targets] for assignment in plan]):
+            logger.error("[TABLE] The table could not be put in order. Aborting submission.")
+            return False
+
+        cells = [(c, row) for c in range(len(columns)) for row in targets]
+        marks_before = self.browser.read_table_marks()
+
+        def record(score, passed: bool):
+            right = None
+            if score is not None and not passed:
+                right = self._read_right_targets(
+                    cells, marks_before, score, self.browser.read_table_marks, self.browser.describe_table
+                )
+            for c, assignment in enumerate(plan):
+                # The total covers all columns, so on its own it says nothing about one of several
+                column_score = score if len(columns) == 1 or passed else None
+                column_right = None if right is None else {row for col, row in right if col == c}
+                memory[c]["history"].append((assignment, column_score, column_right))
+
+        self._record_result = record
+        return True
+
+    def _read_right_targets(self, targets: list, before: list, score: int, read_marks, describe, timeout: float = 4.0):
+        """Waits for the green/red marks after Correction. Returns the right targets, or None if unreadable."""
+        deadline = time.time() + timeout
+        while True:
+            marks = read_marks()
+            right = _right_targets_from_marks(marks, before, targets, score)
+            if right is not None:
+                logger.info(f"🎨 [MARKS] {len(right)}/{len(targets)} answer(s) are right and stay locked.")
+                return right
+            if time.time() >= deadline:
+                logger.warning(f"🎨 [MARKS] Colors {marks} do not add up to {score}%. Using the total score only.")
+                logger.warning(f"🎨 [MARKS] HTML: {describe()}")
+                return None
+            self.browser.page.wait_for_timeout(300)
+
+    def _close_microphone_wizard(self):
+        """Closes the sound settings popup that covers the first speaking exercise of a session."""
+        page = self.browser.page
+        close = page.locator(".pronunciation-wizard .close").locator("visible=true").first
+        try:
+            if close.count() == 0:
+                return
+            logger.info("🎤 [Speaking] Closing the sound settings popup...")
+            close.click(timeout=5000)
+            page.locator(".pronunciation-wizard:visible").first.wait_for(state="hidden", timeout=5000)
+        except Exception as e:
+            logger.warning(f"🎤 [Speaking] Could not close the sound settings popup: {str(e).splitlines()[0]}")
+
+    def _read_speaking_score(self, timeout: float = 6.0):
+        """
+        Returns the 0-100 score on the badge of the current exercise, or None if it never appears.
+        The badge prints "78 100" for 78 out of 100, so only the first number is the score.
+        """
+        page = self.browser.page
+        deadline = time.time() + timeout
+        while True:
+            badge = page.evaluate('''() => {
+                const el = Array.from(document.querySelectorAll('.result-badge-text')).find(e => e.offsetParent !== null);
+                return el ? {
+                    shown: (el.innerText || '').trim(),
+                    data: (el.getAttribute('data-result') || '').trim(),
+                    label: (el.closest('.result-badge-container')?.getAttribute('aria-label') || '').trim()
+                } : null;
+            }''')
+            value = badge and next((v for v in (badge["shown"], badge["data"]) if v.isdigit()), None)
+            if value:
+                logger.info(f"🎤 [Speaking] Badge on screen: {badge}")
+                return int(value)
+            if time.time() >= deadline:
+                return None
+            page.wait_for_timeout(500)
+
+    def _solve_speaking_exercise(self, max_recordings: int = 3, min_passing_score: int = 80) -> bool:
+        """
+        Records every sentence/word with Speexx's own sample audio, then moves on.
+        Each recording is rated and saved by Speexx itself, so 'Correction' is not needed.
+        """
+        page = self.browser.page
+        self._navigated_only = True  # Fully handled here: the generic Correction step must not run
+        page.wait_for_timeout(1500)  # the popup opens shortly after the exercise
+        self._close_microphone_wizard()
+
+        score = None
+        previous_score = None
+        for attempt in range(1, max_recordings + 1):
+            items = self.browser.get_speaking_items()
+            if not items or not all(item and item["audio_id"] for item in items):
+                layout = page.evaluate("() => (document.querySelector('.exercise-items')?.outerHTML || '').replace(/\\s+/g, ' ').slice(0, 3000)")
+                logger.error(f"🎤 [Speaking] Unknown speaking layout, nothing recorded: {layout}")
+                break
+            # On a retry, keep the words that are already green
+            todo = [i for i, item in enumerate(items) if attempt == 1 or not item["good"]]
+            if not todo:
+                logger.info("🎤 [Speaking] Every word is already green. The same audio would only get the same score.")
+                break
+            logger.info(f"🎤 [Speaking] Recording {len(todo)}/{len(items)} item(s), attempt {attempt}/{max_recordings}...")
+
+            recorded = 0
+            for i in todo:
+                self.browser.get_speaking_items()  # stamp again: the page may have re-rendered
+                audio = self.browser.get_sample_audio(i, items[i]["audio_id"])
+                if not audio:
+                    logger.error(f"🎤 [Speaking] No sample audio for '{items[i]['text']}'.")
+                    continue
+                logger.info(f"🎤 [Speaking] Speaking: '{items[i]['text']}'")
+                if self.browser.record_speaking_item(i, audio):
+                    recorded += 1
+                self.browser.human_delay(min_sec=0.5, max_sec=1.2)
+
+            if recorded == 0:
+                logger.error("🎤 [Speaking] Nothing could be recorded.")
+                break
+            score = self._read_speaking_score()
+            if score is None and recorded == len(todo):
+                # Everything is recorded but not totalled yet
+                self.click_correction_button()
+                score = self._read_speaking_score()
+            logger.info(f"🎤 [Speaking] Score: {score}% (Required Threshold: {min_passing_score}%)")
+            if score is not None and score >= min_passing_score:
+                break
+            if score is not None and score == previous_score:
+                logger.info("🎤 [Speaking] Recording again did not change the score. Not trying further.")
+                break
+            previous_score = score
+
+        if score is None or score < min_passing_score:
+            logger.warning(f"🎤 [Speaking] Moving on without passing (score: {score}).")
+        return self._press_next_only()
+
+    def _press_next_only(self) -> bool:
+        """Moves to the next exercise with 'Next' only, never 'Correction'."""
+        page = self.browser.page
+        nxt = page.locator(
+            "button.next, button.nxt-exercise, button:has-text('Next'), a:has-text('Next'), .next-exercise-arrow"
+        ).locator("visible=true").first
+        if nxt.count() == 0:
+            logger.warning("🎤 [Speaking] No 'Next' button on screen yet.")
+            return True
+        url_before = page.url
+        try:
+            nxt.click(timeout=5000)
+        except Exception:
+            # Something (e.g. a dialog) covers the button: trigger it directly
+            nxt.evaluate("el => el.click()")
+        for _ in range(10):
+            if page.url != url_before:
+                break
+            page.wait_for_timeout(300)
+        return True
+
     def advance_to_next_exercise(self) -> bool:
         """Finds and clicks Next / Continue button across frames and main page to advance to next question."""
         page = self.browser.page
@@ -1764,21 +2254,11 @@ class SpeexxSolver:
 
         return False
 
-    def solve_exercise_until_passed(self, max_retries: int = 5, min_passing_score: int = 80) -> bool:
-        """
-        Completely autonomous solver loop:
-        Solves the exercise, checks score, and if < 80%, AUTOMATICALLY retries with memory
-        again and again until it achieves >= min_passing_score (80%)!
-        NEVER reports success or advances if score < 80%!
-        """
+    def _is_already_passed(self) -> bool:
+        """True if the exercise on screen already shows a score >= 80%."""
         page = self.browser.page
-        if not page:
-            return False
-
-        # Guard 0: Check if page is ALREADY PASSED (e.g. score >= 80% or 100/100, Next button ready)
-        # If already passed, NEVER re-solve or re-submit! Advance to Next directly!
         try:
-            already_passed = page.evaluate('''() => {
+            return bool(page.evaluate('''() => {
                 const badgeText = document.querySelector('.result-badge-text');
                 if (badgeText) {
                     const v = parseInt(badgeText.getAttribute('data-result') || badgeText.innerText.trim(), 10);
@@ -1796,26 +2276,110 @@ class SpeexxSolver:
                     if (sBlocks.length > 0 && sBlocks.every(b => b.classList.contains('success'))) return true;
                 }
                 return false;
-            }''')
-            if (already_passed):
+            }'''))
+        except Exception as e:
+            logger.debug(f"Notice on already passed check: {e}")
+            return False
+
+    def _find_packet_summary_button(self):
+        """Returns the visible 'Continue learning' button of the packet summary screen, or None."""
+        page = self.browser.page
+        if not _is_packet_url(page.url):
+            return None
+        try:
+            if page.locator("button.correct:visible").count() > 0:
+                return None  # Still on an exercise
+            matches = page.get_by_text(re.compile(r"^\s*(เรียนรู้ต่อ|Continue learning)\s*$", re.I))
+            for i in range(matches.count()):
+                if matches.nth(i).is_visible():
+                    return matches.nth(i)
+        except Exception as e:
+            logger.debug(f"Notice on packet summary check: {e}")
+        return None
+
+    def _leave_packet_summary(self, button):
+        """Leaves the summary screen shown after the last exercise of a packet."""
+        page = self.browser.page
+        dashboard_url = PACKET_PATH.split(page.url)[0]
+        logger.info("🏁 [PACKET COMPLETE] All exercises in this packet are done. Clicking 'Continue learning'...")
+        try:
+            button.click()
+            for _ in range(16):
+                page.wait_for_timeout(500)
+                if self._find_packet_summary_button() is None:
+                    return
+        except Exception as e:
+            logger.debug(f"Notice on leaving packet summary: {e}")
+        logger.warning("Still on the packet summary screen. Opening the course dashboard instead...")
+        page.goto(dashboard_url, wait_until="domcontentloaded")
+
+    def _skip_finished_page(self, timeout: float = 6.0) -> bool:
+        """
+        Moves on without answering if the current page is a packet summary or an already passed exercise.
+        Speexx renders exercises after the page loads, so wait for content before deciding.
+        """
+        page = self.browser.page
+        if not _is_packet_url(page.url):
+            return False
+        deadline = time.time() + timeout
+        content_seen = False
+        while True:
+            button = self._find_packet_summary_button()
+            if button is not None:
+                self._leave_packet_summary(button)
+                return True
+            if self._is_already_passed():
+                self._close_microphone_wizard()
                 logger.info("🎉 [ALREADY PASSED] Exercise is ALREADY passed with score >= 80%! Advancing to Next directly without re-solving...")
                 self.advance_to_next_exercise()
                 return True
-        except Exception as e:
-            logger.debug(f"Notice on already passed check: {e}")
+            # Check once more after the exercise appears: its score badge may render slightly later
+            if content_seen or time.time() >= deadline:
+                return False
+            content_seen = page.locator(".exercise-items:visible").count() > 0
+            page.wait_for_timeout(500)
 
-        # Pre-check: If page already displays evaluated results (e.g. from previous run),
-        # harvest green/correct and red/wrong answers into memory immediately!
-        self._harvest_existing_results_into_memory()
+    def solve_exercise_until_passed(self, max_retries: int = 5, min_passing_score: int = 80) -> bool:
+        """
+        Completely autonomous solver loop:
+        Solves the exercise, checks score, and if < 80%, AUTOMATICALLY retries with memory
+        again and again until it achieves >= min_passing_score (80%)!
+        NEVER reports success or advances if score < 80%!
+        """
+        page = self.browser.page
+        if not page:
+            return False
 
-        # Reset retry counter for this exercise URL so it doesn't carry over stale counts
-        cur_url = page.url or "default"
-        if hasattr(self, "_step_retry_counts"):
-            self._step_retry_counts[cur_url] = 0
+        new_page = True
+        attempt = 0
+        while attempt < max_retries:
+            attempt += 1
+            # Never re-solve or re-submit a finished page: a worse answer would overwrite its score
+            if self._skip_finished_page():
+                return True
 
-        for attempt in range(1, max_retries + 1):
+            if new_page:
+                # If page already displays evaluated results (e.g. from previous run),
+                # harvest green/correct and red/wrong answers into memory immediately!
+                self._harvest_existing_results_into_memory()
+
+                # Reset retry counter for this exercise URL so it doesn't carry over stale counts
+                cur_url = page.url or "default"
+                if hasattr(self, "_step_retry_counts"):
+                    self._step_retry_counts[cur_url] = 0
+                new_page = False
+
             logger.info(f"🚀 [AUTO-SOLVER] Round #{attempt}/{max_retries} for current question (Goal: >= {min_passing_score}%)...")
+            self._navigated_only = False
+            url_before = page.url
             success = self.auto_solve_step()
+            if self._navigated_only:
+                # Pressing Correction now would submit blank answers for the page that was just opened
+                logger.info("Opened another page without answering. Checking it before solving...")
+                new_page = True
+                if page.url != url_before:
+                    attempt = 0  # The new page gets its own full set of retries
+                continue
             if not success:
                 logger.warning(f"⚠️ Round #{attempt} auto_solve_step failed (0 words placed or step aborted). Reloading page and retrying...")
                 try:
@@ -2038,6 +2602,10 @@ class SpeexxSolver:
                 except Exception as e:
                     pass
 
+            record_result, self._record_result = self._record_result, None
+            if record_result:
+                record_result(score, score is not None and score >= min_passing_score)
+
             # Determine whether passed (Must be >= min_passing_score)
             passed = False
             if score is not None:
@@ -2100,7 +2668,7 @@ class SpeexxSolver:
 
             # Skip slot memory forbid for mark_text activities (which have no blanks)
             is_mark_text = getattr(self, "_last_activity_type", "") == "mark_text"
-            target_items = [] if is_mark_text else (slot_results if slot_results else (input_results if input_results else gap_results))
+            target_items = [] if (is_mark_text or record_result) else (slot_results if slot_results else (input_results if input_results else gap_results))
             for item in target_items:
                 idx = item.get("slotIndex")
                 text = item.get("text", "")

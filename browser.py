@@ -5,11 +5,51 @@ import random
 import logging
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, BrowserContext, Page, Frame
 import config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("SpeexxBrowser")
+
+
+# Virtual microphone for speaking exercises. Installed on every page but passive: getUserMedia
+# returns the real microphone unless a clip has been loaded. Each recording then hears the clip
+# once, shortly after the page opens the microphone.
+VIRTUAL_MIC_JS = """(() => {
+    const md = navigator.mediaDevices;
+    if (!md || window.__virtualMic) return;
+    const real = md.getUserMedia.bind(md);
+    const mic = window.__virtualMic = { clip: null, opened: 0 };
+    let ctx = null;
+    mic.load = async (b64) => {
+        ctx = ctx || new AudioContext();
+        const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        const clip = await ctx.decodeAudioData(bytes.buffer);
+        let peak = 0;
+        for (let ch = 0; ch < clip.numberOfChannels; ch++)
+            for (const v of clip.getChannelData(ch)) peak = Math.max(peak, Math.abs(v));
+        mic.gain = peak > 0 ? 0.9 / peak : 1;
+        mic.clip = clip;
+        mic.opened = 0;
+        return clip.duration;
+    };
+    mic.clear = () => { mic.clip = null; };
+    md.getUserMedia = async (constraints) => {
+        if (!mic.clip || !constraints || !constraints.audio) return real(constraints);
+        await ctx.resume();
+        const out = ctx.createMediaStreamDestination();
+        const gain = ctx.createGain();
+        const source = ctx.createBufferSource();
+        gain.gain.value = mic.gain;
+        source.buffer = mic.clip;
+        source.connect(gain).connect(out);
+        source.start(ctx.currentTime + 0.6);
+        mic.nodes = [source, gain, out];
+        mic.opened += 1;
+        return out.stream;
+    };
+})()"""
 
 
 def _norm_text(text: str) -> str:
@@ -28,6 +68,31 @@ EXCLUDED_UI_WORDS = {
     "you", "can", "do", "better", "score", "standard-packet"
 }
 
+# JS helper: how Speexx marked an element after Correction ("green", "red" or ""), by class or color
+MARK_OF_JS = """
+    const hueMark = (color) => {
+        const v = ((color.match(/rgba?\\(([^)]+)\\)/) || [])[1] || '').split(/[ ,/]+/).filter(Boolean).map(Number);
+        if (v.length < 3 || (v.length > 3 && v[3] < 0.2)) return '';
+        const [r, g, b] = v, max = Math.max(r, g, b), min = Math.min(r, g, b);
+        if (max < 60 || (max - min) / max < 0.25) return '';
+        const d = max - min;
+        const hue = 60 * (max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4);
+        return hue >= 75 && hue <= 175 ? 'green' : (hue <= 18 || hue >= 340) ? 'red' : '';
+    };
+    const markOf = (el) => {
+        const cls = (el.getAttribute('class') || '').toLowerCase().split(/[\\s_-]+/);
+        if (cls.some(c => ['incorrect', 'wrong', 'error', 'false', 'red', 'danger'].includes(c))) return 'red';
+        if (cls.some(c => ['correct', 'success', 'true', 'green'].includes(c))) return 'green';
+        const st = getComputedStyle(el);
+        const colors = [st.backgroundColor, st.color, st.boxShadow];
+        if (parseFloat(st.borderTopWidth) > 0 && st.borderTopStyle !== 'none') colors.push(st.borderTopColor);
+        if (parseFloat(st.borderBottomWidth) > 0 && st.borderBottomStyle !== 'none') colors.push(st.borderBottomColor);
+        const found = colors.map(hueMark);
+        return found.includes('red') ? 'red' : found.includes('green') ? 'green' : '';
+    };
+"""
+
+
 class SpeexxBrowser:
     def __init__(self):
         self.playwright = None
@@ -39,6 +104,9 @@ class SpeexxBrowser:
         self.captured_audio_urls = []
         self.captured_audio_bytes = {}
         self.last_eps_solutions = {}
+        self.last_eps_path = ""  # URL path of the exercise last_eps_solutions belongs to
+        self.speaking_sources = {}  # {exercise number: track id} of the open pronunciation packet
+        self._sample_audio = {}  # {(url path, audio id): bytes}
 
     def _handle_network_request(self, request):
         """Intercepts all network requests to monitor API calls and tracking data."""
@@ -92,6 +160,11 @@ class SpeexxBrowser:
                         text_preview = resp_text[:500]
                         logger.info(f"🌐 [NETWORK RESPONSE] [{status}] {url} -> {text_preview}")
 
+                        if resp_text and re.search(r"/pronunciation-packet/\d+/folders/[^/]+$", urlsplit(url).path):
+                            self.speaking_sources = {
+                                ex["ordinal"]: ex["source"] for ex in json.loads(resp_text).get("exercises", [])
+                            }
+
                                                 # Automatically harvest correct solutions from Speexx grading responses!
                         if "eps-correct" in url.lower() and resp_text:
                             extracted = {}
@@ -119,6 +192,7 @@ class SpeexxBrowser:
                                             pass
                             if extracted:
                                 self.last_eps_solutions = extracted
+                                self.last_eps_path = urlsplit(self.page.url).path
                                 logger.info(f"🎯 [AUTO-HARVEST EPS SOLUTIONS] Captured {len(self.last_eps_solutions)} true solutions: {self.last_eps_solutions}")
                     except Exception:
                         pass
@@ -173,6 +247,16 @@ class SpeexxBrowser:
 
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         
+        # Allow the real microphone on Speexx so speaking exercises never block on a permission prompt
+        try:
+            self.context.grant_permissions(["microphone"], origin="https://portal.speexx.com")
+        except Exception as e:
+            logger.warning(f"Could not grant microphone permission: {e}")
+        try:
+            self.context.add_init_script(VIRTUAL_MIC_JS)
+        except Exception as e:
+            logger.warning(f"Could not install the virtual microphone: {e}")
+
         # Attach network request & response listeners to monitor API calls and media
         try:
             self.context.on("request", self._handle_network_request)
@@ -1195,6 +1279,18 @@ class SpeexxBrowser:
                     // TYPED FILL-IN-THE-BLANKS (Every input element gets its own slot)
                     let textInputs = [];
                     const allInpEls = Array.from(document.querySelectorAll('.exercise-items input.answer, .exercise-items input[type="text"], .exercise-content input.answer, .exercise-content input[type="text"], input.answer, input[type="text"]:not([class*="search"])'));
+                    // The sentence around an input with ___ for each of its blanks: "What ___ we ___ ?"
+                    const rowTextOf = (row) => {
+                        const parts = [];
+                        const collect = (node) => {
+                            if (allInpEls.includes(node)) parts.push('___');
+                            else if (node.nodeType === 3) parts.push(node.textContent || '');
+                            else if (node.nodeType === 1 && !['SCRIPT', 'STYLE', 'BUTTON'].includes(node.tagName)) node.childNodes.forEach(collect);
+                        };
+                        collect(row);
+                        return parts.join(' ').replace(/\\s+/g, ' ').trim();
+                    };
+                    const inputRows = [];
                     if (allInpEls.length > 0) {
                         allInpEls.forEach((inp, idx) => {
                             const item = inp.closest('.item, .statement-row, li, tr, p, .exercise-content') || inp.parentElement;
@@ -1226,8 +1322,11 @@ class SpeexxBrowser:
                             const fullPrompt = `${prefixText} ___ ${suffixText}`.trim();
 
                             const spk = item ? item.querySelector('button.speaker, [class*="speaker"], [class*="audio-button"], .btn-speaker, button:has(.icon-speaker), .loudspeaker, [class*="volume"]') : null;
+                            if (!inputRows.includes(item)) inputRows.push(item);
                             textInputs.push({
                                 index: idx,
+                                row: inputRows.indexOf(item),
+                                row_text: item ? rowTextOf(item) : '___',
                                 prompt: fullPrompt,
                                 prefix: prefixText,
                                 suffix: suffixText,
@@ -1299,7 +1398,9 @@ class SpeexxBrowser:
                     let activity = 'standard';
                     if (isPronunciation) {
                         activity = 'pronunciation';
-                    } else if (pictureItems.length > 0 && wordChips.length > 0) {
+                    } else if (pictureItems.length > 0 && wordChips.length > 0
+                        // Blanks inside a text are solved from the text; the pictures only illustrate it
+                        && dragSentences.every(s => !s.replace(/___\\(\\d+\\)/g, '').trim())) {
                         activity = 'picture_matching';
                     } else if ((speexxTypeClass === 'type-multiple-choice' || speexxTypeClass === 'type-single-choice' || choiceOptions.length > 0) && choiceOptions.length > 0 && textInputs.length === 0) {
                         activity = 'choice_list';
@@ -1938,52 +2039,100 @@ class SpeexxBrowser:
 
         return moved_any
 
-    def _read_table_cells(self, frame) -> list:
+    def _read_table(self, frame) -> dict:
         """
-        Current state of a type-scrambled-table exercise as
-        [{'prompt':..., 'text':..., 'id':...}] in row order (top to bottom).
+        Current state of a type-scrambled-table exercise, top to bottom:
+        {"headers": [...], "rows": [{"prompt": ..., "cells": [text per movable column]}]}.
+        Each movable cell is stamped with data-autocell="<row>-<column>" for _drag_cell_onto().
         Visible rows only -- Speexx renders hidden duplicates for its responsive
         breakpoints, and acting on a clone moves nothing on screen.
         """
         try:
             return frame.evaluate('''() => {
-                const roots = Array.from(document.querySelectorAll('.exercise-items'))
-                    .filter(el => el.offsetParent !== null);
-                const root = roots[0];
-                if (!root) return [];
-                return Array.from(root.querySelectorAll('.item'))
-                    .filter(el => el.offsetParent !== null)
-                    .map(item => {
-                        const cell = item.querySelector('.scrambled-cell[data-scrambled-cell-id]');
-                        if (!cell) return null;
-                        const p = item.querySelector('.text');
-                        return {
-                            prompt: p ? (p.innerText || '').trim() : '',
-                            text: (cell.innerText || '').trim(),
-                            id: cell.getAttribute('data-scrambled-cell-id')
-                        };
-                    }).filter(Boolean);
-            }''') or []
+                document.querySelectorAll('[data-autocell]').forEach(el => el.removeAttribute('data-autocell'));
+                const shown = (el) => el.offsetParent !== null;
+                const root = Array.from(document.querySelectorAll('.exercise-items')).filter(shown)[0];
+                const headers = [], rows = [];
+                if (!root) return { headers, rows };
+                Array.from(root.querySelectorAll('.item')).filter(shown).forEach(item => {
+                    const cells = Array.from(item.querySelectorAll('.scrambled-cell[data-scrambled-cell-id]')).filter(shown);
+                    if (!cells.length) {
+                        // The title row ("verb | simple past | past participle") is an .item as well
+                        if (!rows.length && !headers.length) {
+                            headers.push(...(item.innerText || '').split(/[\\t\\n]+/).map(t => t.trim()).filter(Boolean));
+                        }
+                        return;
+                    }
+                    cells.forEach((cell, c) => cell.setAttribute('data-autocell', rows.length + '-' + c));
+                    const p = item.querySelector('.text');
+                    rows.push({
+                        prompt: p ? (p.innerText || '').trim() : '',
+                        cells: cells.map(cell => (cell.innerText || '').trim())
+                    });
+                });
+                return { headers, rows };
+            }''') or {"headers": [], "rows": []}
         except Exception as e:
-            logger.debug(f"Notice on _read_table_cells: {e}")
-            return []
+            logger.debug(f"Notice on _read_table: {e}")
+            return {"headers": [], "rows": []}
 
-    def _drag_cell_onto(self, frame, id_a: str, id_b: str) -> bool:
+    def read_table(self) -> dict:
+        """The scrambled table on screen (see _read_table), from whichever frame holds it."""
+        for frame in self.get_all_frames():
+            table = self._read_table(frame)
+            if table["rows"]:
+                return table
+        return {"headers": [], "rows": []}
+
+    def read_table_marks(self) -> list:
+        """How Speexx marked each movable cell, column by column: "green", "red" or ""."""
+        for frame in self.get_all_frames():
+            rows = self._read_table(frame)["rows"]
+            if not rows:
+                continue
+            try:
+                return frame.evaluate('''([rows, columns]) => {''' + MARK_OF_JS + '''
+                    const marks = [];
+                    for (let c = 0; c < columns; c++) {
+                        for (let r = 0; r < rows; r++) {
+                            const cell = document.querySelector(`[data-autocell="${r}-${c}"]`);
+                            const found = cell ? [cell, ...cell.querySelectorAll('*')].map(markOf) : [];
+                            marks.push(found.includes('red') ? 'red' : found.includes('green') ? 'green' : '');
+                        }
+                    }
+                    return marks;
+                }''', [len(rows), len(rows[0]["cells"])])
+            except Exception as e:
+                logger.warning(f"Could not read table marks: {e}")
+        return []
+
+    def describe_table(self) -> str:
+        """HTML of the first table rows, for the log when a layout cannot be read."""
+        for frame in self.get_all_frames():
+            try:
+                html = frame.evaluate('''() => Array.from(document.querySelectorAll('.exercise-items .item'))
+                    .filter(el => el.offsetParent !== null).slice(0, 2)
+                    .map(el => el.outerHTML.split(/\\s+/).join(' ').slice(0, 1500)).join(' || ')''')
+                if html:
+                    return html
+            except Exception as e:
+                logger.debug(f"Notice on describe_table: {e}")
+        return "(no table found)"
+
+    def _drag_cell_onto(self, frame, cell_a: str, cell_b: str) -> bool:
         """
-        Drags cell id_a onto cell id_b with a real, stepped mouse gesture (jQuery-UI
-        ignores the single-jump movement Playwright's drag_to() produces).
+        Drags one stamped cell ("<row>-<column>") onto another with a real, stepped mouse gesture
+        (jQuery-UI ignores the single-jump movement Playwright's drag_to() produces).
 
         Deliberately makes NO assumption about whether the widget swaps the pair or
         inserts-and-shifts: the caller re-reads the DOM afterwards and reacts to what
         actually happened. Assuming "swap" here is what scrambled the whole table.
         """
         try:
-            # ':visible' matters: Speexx renders hidden responsive duplicates that reuse
-            # the same ids, and dragging a clone is a silent no-op on screen.
-            a = frame.locator(f'.scrambled-cell[data-scrambled-cell-id="{id_a}"]:visible').first
-            b = frame.locator(f'.scrambled-cell[data-scrambled-cell-id="{id_b}"]:visible').first
+            a = frame.locator(f'[data-autocell="{cell_a}"]')
+            b = frame.locator(f'[data-autocell="{cell_b}"]')
             if a.count() == 0 or b.count() == 0:
-                logger.warning(f"  Cell {id_a} or {id_b} has no visible element to drag.")
+                logger.warning(f"  Cell {cell_a} or {cell_b} has no visible element to drag.")
                 return False
             a.scroll_into_view_if_needed()
             ab, bb = a.bounding_box(), b.bounding_box()
@@ -2010,63 +2159,50 @@ class SpeexxBrowser:
             logger.debug(f"Notice on _drag_cell_onto: {e}")
             return False
 
-    def solve_scrambled_table(self, target_texts: list) -> bool:
+    def solve_scrambled_table(self, target_columns: list) -> bool:
         """
         For Speexx type-scrambled-table ("Link the sentences that go together"): every
         answer cell is already on screen, just against the wrong prompt.
+        target_columns holds the wanted texts of each movable column, in row order.
+        Cells are only moved within their own column.
         """
-        if not self.page or not target_texts:
+        if not self.page or not target_columns:
             return False
 
-        wanted = [_norm_text(t) for t in target_texts]
+        wanted = [[_norm_text(t) for t in column] for column in target_columns]
 
         for frame in self.get_all_frames():
-            rows = self._read_table_cells(frame)
-            if not rows:
+            def _column(c: int) -> list:
+                return [_norm_text(r["cells"][c]) for r in self._read_table(frame)["rows"] if c < len(r["cells"])]
+
+            if not self._read_table(frame)["rows"]:
                 continue
 
-            # Check if already 100% correct
-            if len(rows) >= len(wanted) and [_norm_text(r["text"]) for r in rows[:len(wanted)]] == wanted:
-                logger.info("✅ Scrambled table is already in the correct order!")
-                return True
-
             drags = 0
-            probed = False
-            for pass_no in range(5):
-                rows = self._read_table_cells(frame)
-                if [_norm_text(r["text"]) for r in rows[:len(wanted)]] == wanted:
-                    break
-
-                for pos in range(min(len(wanted), len(rows))):
-                    rows = self._read_table_cells(frame)
-                    if pos >= len(rows) or not wanted[pos]:
-                        continue
-                    if _norm_text(rows[pos]["text"]) == wanted[pos]:
-                        continue
-
-                    # Search the WHOLE table for the cell holding wanted answer
-                    src = next((i for i, r in enumerate(rows)
-                                if _norm_text(r["text"]) == wanted[pos]), None)
-                    if src is None:
-                        logger.warning(f"  Row #{pos+1}: no cell holds the wanted answer.")
-                        continue
-
-                    if self._drag_cell_onto(frame, rows[src]["id"], rows[pos]["id"]):
+            for c, want in enumerate(wanted):
+                if sorted(_column(c)) != sorted(want):
+                    logger.error(f"  Column #{c+1}: wanted {want}, but it holds {_column(c)}. Nothing was moved.")
+                    return False
+                for _ in range(3):
+                    if _column(c) == want:
+                        break
+                    for pos in range(len(want)):
+                        now = _column(c)
+                        if now[pos] == want[pos]:
+                            continue
+                        # A cell that already sits where it belongs stays there, even if its text matches
+                        src = next(i for i, text in enumerate(now) if text == want[pos] and want[i] != text)
+                        self._drag_cell_onto(frame, f"{src}-{c}", f"{pos}-{c}")
                         drags += 1
-                        time.sleep(0.2)
-                        after = self._read_table_cells(frame)
+                        if _column(c) == now:
+                            # Nothing moved: push the other cell in reverse
+                            self._drag_cell_onto(frame, f"{pos}-{c}", f"{src}-{c}")
+                            drags += 1
 
-                        if pos < len(after) and _norm_text(after[pos]["text"]) != wanted[pos]:
-                            # Try pushing the other cell in reverse
-                            if self._drag_cell_onto(frame, rows[pos]["id"], rows[src]["id"]):
-                                drags += 1
-                                time.sleep(0.2)
-
-            final = self._read_table_cells(frame)
-            ok = sum(1 for i, r in enumerate(final)
-                     if i < len(wanted) and _norm_text(r["text"]) == wanted[i])
-            logger.info(f"Scrambled table: {ok}/{len(wanted)} rows correct after {drags} drag(s).")
-            return ok == len(wanted)
+            right = sum(have == need for c, want in enumerate(wanted) for have, need in zip(_column(c), want))
+            total = sum(len(want) for want in wanted)
+            logger.info(f"Scrambled table: {right}/{total} cells in place after {drags} drag(s).")
+            return right == total
 
         return False
 
@@ -2113,12 +2249,17 @@ class SpeexxBrowser:
                                 const item = items[itemIdx];
                                 const wantedNorm = (wanted || []).map(norm).filter(Boolean);
                                 const labels = Array.from(item.querySelectorAll('label.choice-option'));
+                                const textOf = (lab) => {
+                                    const lbl = lab.querySelector('.choice-option-label, .text');
+                                    return norm(lbl ? lbl.innerText : lab.innerText);
+                                };
+                                const texts = labels.map(textOf);
                                 labels.forEach(lab => {
                                     const inp = lab.querySelector('input');
-                                    const lbl = lab.querySelector('.choice-option-label, .text');
-                                    const rawText = (lbl ? lbl.innerText : lab.innerText || '').trim();
-                                    const textNorm = norm(rawText);
-                                    const shouldCheck = wantedNorm.some(w => w === textNorm || (w && (textNorm.includes(w) || w.includes(textNorm))));
+                                    const textNorm = textOf(lab);
+                                    // A partial match counts only if no option has exactly the wanted text
+                                    const shouldCheck = wantedNorm.some(w => w === textNorm
+                                        || (textNorm && !texts.includes(w) && (textNorm.includes(w) || w.includes(textNorm))));
 
                                     if (inp) {
                                         if (shouldCheck !== inp.checked) {
@@ -2173,6 +2314,52 @@ class SpeexxBrowser:
 
         return 0
 
+    def count_checked_options(self) -> int:
+        """Returns how many choice options are selected on the page."""
+        return sum(frame.locator("label.choice-option input:checked").count() for frame in self.get_all_frames())
+
+    def get_option_pictures(self) -> list:
+        """Returns a PNG of every choice option's box (its picture and checkbox), in page order."""
+        for frame in self.get_all_frames():
+            labels = frame.locator("label.choice-option")
+            if labels.count() == 0:
+                continue
+            try:
+                # The largest box around an option that holds no other option
+                labels.evaluate_all("""labels => labels.forEach((lab, i) => {
+                    let box = lab;
+                    while (box.parentElement && !box.parentElement.matches('.exercise-items, body')
+                        && box.parentElement.querySelectorAll('label.choice-option').length === 1) box = box.parentElement;
+                    box.setAttribute('data-autooption', String(i));
+                })""")
+                boxes = [frame.locator(f'[data-autooption="{i}"]') for i in range(labels.count())]
+                for box in boxes:
+                    box.scroll_into_view_if_needed(timeout=5000)  # triggers lazy loading
+                self.page.wait_for_timeout(1000)
+                return [box.screenshot(timeout=8000) for box in boxes]
+            except Exception as e:
+                logger.warning(f"Could not read option pictures: {e}")
+        return []
+
+    def pick_choice_option(self, option_idx: int, wanted: bool = True) -> bool:
+        """Selects (or clears) one option by its position, for options that have no text to match."""
+        for frame in self.get_all_frames():
+            labels = frame.locator("label.choice-option")
+            if labels.count() <= option_idx:
+                continue
+            label = labels.nth(option_idx)
+            for target in ("label", "input"):
+                label.evaluate("""(lab, [target, wanted]) => {
+                    const inp = lab.control || lab.querySelector('input');
+                    lab.scrollIntoView({ block: 'center' });
+                    if (!inp || inp.checked !== wanted) (target === 'input' && inp ? inp : lab).click();
+                }""", [target, wanted])
+                self.page.wait_for_timeout(300)
+                if label.evaluate("lab => !!(lab.control || lab.querySelector('input'))?.checked") == wanted:
+                    return True
+            logger.warning(f"Option #{option_idx + 1} did not get selected: {label.evaluate('lab => lab.outerHTML')[:500]}")
+        return False
+
     def solve_true_false(self, answers: list) -> bool:
         """
         Solves True/False exercises.
@@ -2226,6 +2413,377 @@ class SpeexxBrowser:
                 logger.debug(f"Notice on tag_drop_slots: {e}")
 
         return 0
+
+    def get_speaking_items(self) -> list:
+        """
+        Lists the sentences/words to record as {"audio_id", "text", "good"} and stamps each one
+        with data-autospeak="<index>". "good" means every word was already rated green.
+        """
+        return self.page.evaluate('''() => {
+            document.querySelectorAll('[data-autospeak]').forEach(el => el.removeAttribute('data-autospeak'));
+            const mics = Array.from(document.querySelectorAll('.exercise-items .microphone-button'))
+                .filter(el => el.offsetParent !== null);
+            return mics.map((mic, i) => {
+                let box = mic.parentElement;
+                while (box && !box.matches('.exercise-items') && !box.querySelector('.play-button')) box = box.parentElement;
+                // The box must belong to this microphone alone, or the wrong sample could be played
+                if (!box || box.matches('.exercise-items')
+                    || Array.from(box.querySelectorAll('.microphone-button')).filter(el => el.offsetParent !== null).length !== 1) return null;
+                box.setAttribute('data-autospeak', String(i));
+                const ratings = Array.from(box.querySelectorAll('.word-result')).map(el => el.className);
+                return {
+                    audio_id: box.querySelector('.play-button').getAttribute('data-audio-id') || '',
+                    text: Array.from(box.querySelectorAll('.word')).map(el => el.innerText.trim()).join(' '),
+                    good: ratings.length > 0 && ratings.every(c => c.includes('result-green'))
+                };
+            });
+        }''')
+
+    def get_sample_audio(self, index: int, audio_id: str) -> bytes:
+        """Returns Speexx's own sample recording for one speaking item (see get_speaking_items)."""
+        ordinal = re.search(r"/exercise/(\d+)", self.page.url)
+        source = self.speaking_sources.get(int(ordinal.group(1))) if ordinal else None
+        key = (urlsplit(self.page.url).path, audio_id)
+        if key in self._sample_audio:
+            return self._sample_audio[key]
+
+        track = re.compile(rf"/track-{source or '[0-9]+'}-{re.escape(audio_id)}\.(mp3|ogg|m4a|wav)")
+        audio = b""
+        if source:
+            audio = next((data for url, data in self.captured_audio_bytes.items() if track.search(url)), b"")
+        if not audio:
+            try:
+                with self.page.expect_response(lambda r: bool(track.search(r.url)) and r.ok, timeout=8000) as info:
+                    self.page.locator(f'[data-autospeak="{index}"] .play-button').click(timeout=5000)
+                audio = info.value.body()
+            except Exception as e:
+                logger.warning(f"Sample audio did not load from the play button: {str(e).splitlines()[0]}")
+        if not audio and source:
+            audio = self.download_audio(
+                f"https://d2d81dmxsitsnp.cloudfront.net/static/media/track/track-{source}-{audio_id}.mp3"
+            ) or b""
+        if audio:
+            self._sample_audio[key] = audio
+        return audio
+
+    def record_speaking_item(self, index: int, audio: bytes) -> bool:
+        """
+        Records one speaking item with `audio` as the microphone input and waits for its rating.
+        Speexx stops the recording by itself, then posts it to /pronunciation/assess.
+        """
+        page = self.page
+        item = f'[data-autospeak="{index}"]'
+        mic = page.locator(f"{item} .microphone-button")
+        try:
+            page.evaluate(VIRTUAL_MIC_JS)
+            duration = page.evaluate("b64 => window.__virtualMic.load(b64)", base64.b64encode(audio).decode())
+            # The microphone stays disabled while the sample is playing
+            page.locator(f"{item} .microphone-button:not(.disabled)").wait_for(timeout=int(duration * 1000) + 10000)
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and "/pronunciation/assess" in r.url,
+                timeout=int(duration * 1000) + 45000,
+            ) as info:
+                mic.click(timeout=5000)
+                page.wait_for_timeout(1500)
+                if not page.evaluate("() => window.__virtualMic.opened"):
+                    raise RuntimeError("the page did not open the virtual microphone")
+                try:
+                    page.locator(f"{item} .microphone-button:not(.active)").wait_for(timeout=int(duration * 1000) + 12000)
+                except Exception:
+                    logger.info("🎤 [Speaking] Recording did not stop by itself. Stopping it...")
+                    mic.click(timeout=5000)
+            if not info.value.ok:
+                logger.warning(f"🎤 [Speaking] Speexx could not rate the recording (HTTP {info.value.status}).")
+                return False
+            page.locator(f"{item} .microphone-button:not(.active):not(.pulse)").wait_for(timeout=15000)
+            page.wait_for_timeout(1500)  # the score badge follows the word ratings
+            return True
+        except Exception as e:
+            logger.warning(f"🎤 [Speaking] Recording failed: {str(e).splitlines()[0]}")
+            return False
+        finally:
+            try:
+                page.evaluate("() => window.__virtualMic && window.__virtualMic.clear()")
+            except Exception:
+                pass
+
+    def get_picture_chips(self) -> list:
+        """
+        Lists the unplaced picture chips of a type-picture-choice exercise as {"key", "png"}.
+        The bank is reshuffled on every reload, so "key" is the image file, not the position.
+        Each chip is stamped with data-autopic="<list index>" for place_chip_in_slot().
+        """
+        for frame in self.get_all_frames():
+            try:
+                keys = frame.evaluate('''() => {
+                    document.querySelectorAll('[data-autopic]').forEach(el => el.removeAttribute('data-autopic'));
+                    const chips = Array.from(document.querySelectorAll('.drag-drop[data-drag-drop-id]'))
+                        .filter(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0
+                            && !el.closest('.exercise-items, [data-autoslot-parent]'));
+                    const imageOf = (chip) => {
+                        const img = chip.matches('img') ? chip : chip.querySelector('img');
+                        if (img && (img.currentSrc || img.src)) return img.currentSrc || img.src;
+                        for (const el of [chip, ...chip.querySelectorAll('*')]) {
+                            const m = getComputedStyle(el).backgroundImage.match(/url\\(["']?(.+?)["']?\\)/);
+                            if (m) return m[1];
+                        }
+                        return '';
+                    };
+                    let keys = chips.map(c => imageOf(c).split(/[?#]/)[0]);
+                    if (keys.some(k => !k) || new Set(keys).size !== keys.length) {
+                        keys = chips.map(c => 'id:' + c.getAttribute('data-drag-drop-id'));
+                    }
+                    chips.forEach((c, i) => c.setAttribute('data-autopic', String(i)));
+                    return keys;
+                }''')
+                if keys:
+                    return [
+                        {"key": key, "png": frame.locator(f'[data-autopic="{i}"]').screenshot(timeout=8000)}
+                        for i, key in enumerate(keys)
+                    ]
+            except Exception as e:
+                logger.warning(f"Could not read picture chips: {e}")
+        return []
+
+    def get_word_chips(self) -> list:
+        """Lists the unplaced words of the word bank, stamped with data-autopic for place_chip_in_slot()."""
+        for frame in self.get_all_frames():
+            try:
+                words = frame.evaluate('''() => {
+                    document.querySelectorAll('[data-autopic]').forEach(el => el.removeAttribute('data-autopic'));
+                    const chips = Array.from(document.querySelectorAll('.drag-drop[data-drag-drop-id]'))
+                        .filter(el => el.offsetParent !== null && el.getBoundingClientRect().width > 0
+                            && !el.closest('.exercise-items, [data-autoslot-parent]'));
+                    chips.forEach((c, i) => c.setAttribute('data-autopic', String(i)));
+                    return chips.map(c => (c.innerText || '').trim().split(/\\s+/).join(' '));
+                }''')
+                if words:
+                    return words
+            except Exception as e:
+                logger.warning(f"Could not read word chips: {e}")
+        return []
+
+    def get_slot_pictures(self) -> list:
+        """
+        Returns the picture belonging to each slot stamped by tag_drop_slots(), in slot order, as
+        {"key", "png"}. "key" is the image file, so it still names the same picture after a reload.
+        Returns [] unless every slot has a picture of its own.
+        """
+        for frame in self.get_all_frames():
+            try:
+                keys = frame.evaluate('''() => {
+                    document.querySelectorAll('[data-autoimg]').forEach(el => el.removeAttribute('data-autoimg'));
+                    const slots = Array.from(document.querySelectorAll('[data-autoslot]'))
+                        .sort((a, b) => a.dataset.autoslot - b.dataset.autoslot);
+                    const urlOf = (el) => {
+                        if (el.tagName === 'IMG') return el.currentSrc || el.src || '';
+                        const m = getComputedStyle(el).backgroundImage.match(/url\\(["']?(.+?)["']?\\)/);
+                        return m ? m[1] : '';
+                    };
+                    const picturesIn = (root) => [root, ...root.querySelectorAll('*')].filter(el => {
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 30 && r.height >= 30 && !el.closest('.drag-drop')
+                            && !el.hasAttribute('data-autoimg') && urlOf(el);
+                    });
+                    const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+                    const gap = (a, b) => {
+                        const p = a.getBoundingClientRect(), q = b.getBoundingClientRect();
+                        return Math.hypot(p.left + p.width / 2 - q.left - q.width / 2, p.top + p.height / 2 - q.top - q.height / 2);
+                    };
+                    const own = slots.map((slot, i) => {
+                        // Largest box that holds this slot and no other
+                        let box = slot;
+                        while (box.parentElement && !box.parentElement.matches('.exercise-items, body')
+                            && box.parentElement.querySelectorAll('[data-autoslot]').length === 1) box = box.parentElement;
+                        const picture = picturesIn(box).sort((a, b) => area(b) - area(a))[0];
+                        if (picture) picture.setAttribute('data-autoimg', String(i));
+                        return picture;
+                    });
+                    // Pictures laid out apart from their slots: same order, or else the closest one
+                    const missing = own.filter(picture => !picture).length;
+                    const looseIn = (slot) => picturesIn(slot.closest('.exercise-items') || document.body)
+                        .filter(el => !el.querySelector('[data-autoslot]'));
+                    const inOrder = missing && looseIn(slots[0]).length === missing;
+                    const seen = {};
+                    const keys = slots.map((slot, i) => {
+                        const loose = own[i] ? [] : looseIn(slot);
+                        if (!inOrder) loose.sort((a, b) => gap(a, slot) - gap(b, slot));
+                        const picture = own[i] || loose[0];
+                        if (!picture) return '';
+                        picture.setAttribute('data-autoimg', String(i));
+                        const url = urlOf(picture).split(/[?#]/)[0];
+                        seen[url] = (seen[url] || 0) + 1;
+                        return seen[url] > 1 ? url + '#' + seen[url] : url;
+                    });
+                    // Fixed bars (word bank, header) would cover the pictures in a screenshot
+                    document.querySelectorAll('body *').forEach(el => {
+                        if (/fixed|sticky/.test(getComputedStyle(el).position) && !el.querySelector('[data-autoslot]')) {
+                            el.setAttribute('data-autohide', '');
+                        }
+                    });
+                    return keys;
+                }''')
+                if not keys:
+                    continue
+                if not all(keys):
+                    logger.warning(f"No picture found for slot(s) {[i + 1 for i, k in enumerate(keys) if not k]}.")
+                    return []
+                pictures = [frame.locator(f'[data-autoimg="{i}"]') for i in range(len(keys))]
+                for picture in pictures:
+                    picture.scroll_into_view_if_needed(timeout=5000)  # triggers lazy loading
+                frame.wait_for_function(
+                    "() => Array.from(document.querySelectorAll('img[data-autoimg]')).every(i => i.complete && i.naturalWidth > 0)",
+                    timeout=8000,
+                )
+                return [
+                    {"key": key, "png": picture.screenshot(
+                        timeout=8000, style="[data-autohide], [data-autohide] * { visibility: hidden !important; }"
+                    )}
+                    for key, picture in zip(keys, pictures)
+                ]
+            except Exception as e:
+                logger.warning(f"Could not read slot pictures: {e}")
+        return []
+
+    def place_chip_in_slot(self, chip_idx: int, slot_idx: int) -> bool:
+        """
+        Moves the chip stamped by get_picture_chips()/get_word_chips() into the slot stamped by
+        tag_drop_slots(): the page's own jQuery drop handler first, then a mouse drag, then clicks.
+        """
+        for frame in self.get_all_frames():
+            chip = frame.locator(f'[data-autopic="{chip_idx}"]')
+            slot = frame.locator(f'[data-autoslot="{slot_idx}"]')
+            if chip.count() == 0 or slot.count() == 0:
+                continue
+            target = {
+                "id": chip.get_attribute("data-drag-drop-id"),
+                "holder": slot.evaluate("el => el.parentElement.getAttribute('data-autoslot-parent')"),
+            }
+
+            def _where(timeout: float = 1.2) -> str:
+                """Where the chip is: 'slot', 'other' slot, still in the 'bank', or 'gone' from view."""
+                deadline = time.time() + timeout
+                while True:
+                    where = frame.evaluate('''({id, holder}) => {
+                        const chips = Array.from(document.querySelectorAll(`.drag-drop[data-drag-drop-id="${id}"]`))
+                            .filter(el => el.offsetParent !== null);
+                        const holders = chips.map(el => el.closest('[data-autoslot-parent]')).filter(Boolean)
+                            .map(el => el.getAttribute('data-autoslot-parent'));
+                        if (holders.includes(holder)) return 'slot';
+                        if (holders.length) return 'other';
+                        return chips.some(el => !el.closest('.exercise-items')) ? 'bank' : 'gone';
+                    }''', target)
+                    if where == "slot" or time.time() >= deadline:
+                        return where
+                    time.sleep(0.1)
+
+            def _jquery_drop() -> bool:
+                return frame.evaluate('''({pic, slot}) => {
+                    const jq = window.$ || window.jQuery;
+                    if (!jq) return false;
+                    const slotEl = document.querySelector(`[data-autoslot="${slot}"]`);
+                    const droppable = jq(slotEl).data('ui-droppable');
+                    if (!droppable || !droppable.options || !droppable.options.drop) return false;
+                    droppable.options.drop.call(slotEl, {}, { draggable: jq(`[data-autopic="${pic}"]`) });
+                    return true;
+                }''', {"pic": chip_idx, "slot": slot_idx})
+
+            def _mouse_drag() -> bool:
+                slot.evaluate("el => el.scrollIntoView({block: 'center'})")
+                time.sleep(0.2)
+                src, dst = chip.bounding_box(), slot.bounding_box()
+                if not src or not dst:
+                    return False
+                sx, sy = src["x"] + src["width"] / 2, src["y"] + src["height"] / 2
+                dx, dy = dst["x"] + dst["width"] / 2, dst["y"] + dst["height"] / 2
+                mouse = self.page.mouse
+                mouse.move(sx, sy)
+                mouse.down()
+                try:
+                    mouse.move(sx + 6, sy + 6, steps=4)  # clear jQuery-UI's drag threshold
+                    mouse.move(dx, dy, steps=15)
+                    mouse.move(dx, dy, steps=3)
+                finally:
+                    mouse.up()
+                return True
+
+            def _click_place() -> bool:
+                slot.click(timeout=5000)
+                time.sleep(0.25)
+                chip.click(timeout=5000)
+                return True
+
+            for name, action in (("jQuery drop", _jquery_drop), ("mouse drag", _mouse_drag), ("clicks", _click_place)):
+                try:
+                    if not action():
+                        continue
+                    where = _where()
+                except Exception as e:
+                    logger.warning(f"  Slot #{slot_idx+1}: {name} failed: {str(e).splitlines()[0]}")
+                    continue
+                if where in ("slot", "gone"):
+                    logger.info(f"  ✅ Slot #{slot_idx+1} filled via {name}.")
+                    return True
+                logger.warning(f"  Slot #{slot_idx+1}: {name} left the chip in the wrong place ({where}).")
+                if where == "other":
+                    return False
+            return False
+        return False
+
+    def read_slot_marks(self, count: int) -> list:
+        """
+        Reads how Speexx marked each slot stamped by tag_drop_slots(): "green", "red" or "".
+        Looks at the slot, everything inside it and the box around it. Returns [] if the slots are gone.
+        """
+        for frame in self.get_all_frames():
+            try:
+                marks = frame.evaluate('''(count) => {''' + MARK_OF_JS + '''
+                    let boxes = Array.from(document.querySelectorAll('[data-autoslot-parent]'))
+                        .sort((a, b) => a.dataset.autoslotParent - b.dataset.autoslotParent);
+                    if (boxes.length !== count) {
+                        // Re-rendered after Correction: fall back to one item per slot
+                        boxes = Array.from(document.querySelectorAll('.exercise-items .item')).filter(el => el.offsetParent !== null);
+                    }
+                    if (boxes.length !== count) return [];
+                    return boxes.map(box => {
+                        const els = [box, ...box.querySelectorAll('*')];
+                        let up = box.parentElement;
+                        while (up && !up.matches('.exercise-items, body') && !boxes.some(o => o !== box && up.contains(o))) {
+                            els.push(up, ...Array.from(up.children).filter(el => !el.contains(box)));
+                            up = up.parentElement;
+                        }
+                        const found = els.map(markOf);
+                        return found.includes('red') ? 'red' : found.includes('green') ? 'green' : '';
+                    });
+                }''', count)
+                if marks:
+                    return marks
+            except Exception as e:
+                logger.warning(f"Could not read slot marks: {e}")
+        return []
+
+    def describe_slots(self) -> str:
+        """HTML of the first two slots with their colors, for the log when a layout cannot be read."""
+        for frame in self.get_all_frames():
+            try:
+                html = frame.evaluate('''() => {
+                    const flat = (el, n) => el.outerHTML.split(/\\s+/).join(' ').slice(0, n);
+                    const boxes = Array.from(document.querySelectorAll('[data-autoslot-parent]')).slice(0, 2);
+                    if (!boxes.length) {
+                        const root = document.querySelector('.exercise-items');
+                        return root ? flat(root, 3000) : '';
+                    }
+                    return boxes.map(box => {
+                        const chip = box.querySelector('.drag-drop') || box, st = getComputedStyle(chip);
+                        return `[chip color=${st.color} background=${st.backgroundColor} border=${st.borderTopColor}] `
+                            + flat(box.closest('.item') || box.parentElement, 1500);
+                    }).join(' || ');
+                }''')
+                if html:
+                    return html
+            except Exception as e:
+                logger.debug(f"Notice on describe_slots: {e}")
+        return "(no slots found)"
 
     def place_word_in_slot(self, word: str, slot_idx: int) -> bool:
         """Places target word into blank slot index across all frames."""
@@ -2529,240 +3087,6 @@ class SpeexxBrowser:
             logger.error(f"Failed placing word '{word}' into slot #{slot_idx+1}: {e}")
             return False
 
-
-    def place_all_picture_words(self, ordered_words: list) -> int:
-        """
-        Place ALL picture matching words in one pass using chip-first click ordering.
-        Speexx Picture Matching uses: click CHIP first → click SLOT second.
-        This is the opposite of sentence drag-drop (slot-first).
-        Returns how many words were successfully placed.
-        """
-        if not self.page or not ordered_words:
-            return 0
-
-        placed = 0
-        for frame in self.get_all_frames():
-            try:
-                # First: get all placeholders sorted by visual position (top-left to bottom-right)
-                slot_count = frame.evaluate("""() => {
-                    const slots = Array.from(document.querySelectorAll('.drag-drop-placeholder'))
-                        .filter(el => {
-                            const r = el.getBoundingClientRect();
-                            return r.width > 0 && r.height > 0 && el.offsetParent !== null;
-                        })
-                        .sort((a, b) => {
-                            const ra = a.getBoundingClientRect();
-                            const rb = b.getBoundingClientRect();
-                            // Sort by row first (allowing 30px tolerance), then by column
-                            if (Math.abs(ra.top - rb.top) > 30) return ra.top - rb.top;
-                            return ra.left - rb.left;
-                        });
-                    slots.forEach((el, i) => {
-                        el.setAttribute('data-pic-slot', String(i));
-                        if (el.parentElement) {
-                            el.parentElement.setAttribute('data-pic-slot-parent', String(i));
-                        }
-                    });
-                    return slots.length;
-                }""")
-
-                if not slot_count:
-                    continue
-
-                logger.info(f"[PictureMatch] Found {slot_count} picture slots, {len(ordered_words)} words to place.")
-
-                for idx, word in enumerate(ordered_words):
-                    if not word or idx >= slot_count:
-                        continue
-
-                    success = False
-                    for attempt in range(4):
-                        try:
-                            # Clear any lingering selection
-                            try:
-                                self.page.keyboard.press("Escape")
-                                time.sleep(0.15)
-                                frame.evaluate("""() => {
-                                    if (document.activeElement && document.activeElement.blur) {
-                                        document.activeElement.blur();
-                                    }
-                                }""")
-                                time.sleep(0.1)
-                            except Exception:
-                                pass
-
-                            # Check if slot still needs a word (hasn't been filled)
-                            slot_exists = frame.evaluate(f"""() => {{
-                                const s = document.querySelector('[data-pic-slot="{idx}"]');
-                                return s ? s.offsetParent !== null : false;
-                            }}""")
-                            
-                            if not slot_exists:
-                                # Slot consumed (already filled) - check parent
-                                already_filled = frame.evaluate(f"""() => {{
-                                    const p = document.querySelector('[data-pic-slot-parent="{idx}"]');
-                                    if (!p) return false;
-                                    const chip = p.querySelector('.drag-drop[data-drag-drop-id]');
-                                    return chip ? chip.innerText.trim() : false;
-                                }}""")
-                                if already_filled:
-                                    logger.info(f"  Slot #{idx+1} already filled with '{already_filled}', skipping.")
-                                    success = True
-                                    break
-
-                            # Find the chip in the word bank
-                            chip_sel = frame.evaluate("""(wordText) => {
-                                const chips = Array.from(document.querySelectorAll('.drag-drop[data-drag-drop-id]'))
-                                    .filter(el => {
-                                        // Must be in the bank (not already placed)
-                                        const r = el.getBoundingClientRect();
-                                        if (r.width <= 0 || r.height <= 0) return false;
-                                        // Check it's not inside a filled slot
-                                        if (el.closest('[data-pic-slot-parent]')) return false;
-                                        // Check it's still in the bank area  
-                                        const inBank = el.closest('.draggable-container, .exercise-bottom-bar-main, .word-bank');
-                                        return inBank !== null;
-                                    });
-                                const match = chips.find(c => c.innerText.trim().toLowerCase() === wordText.toLowerCase());
-                                return match ? match.getAttribute('data-drag-drop-id') : null;
-                            }""", word)
-
-                            if not chip_sel:
-                                logger.warning(f"  No chip found for '{word}' in word bank (attempt {attempt+1})")
-                                # Try broader search
-                                chip_sel = frame.evaluate("""(wordText) => {
-                                    const chips = Array.from(document.querySelectorAll('.drag-drop[data-drag-drop-id]'))
-                                        .filter(el => {
-                                            const r = el.getBoundingClientRect();
-                                            if (r.width <= 0 || r.height <= 0) return false;
-                                            if (el.closest('[data-pic-slot-parent]')) return false;
-                                            return true;
-                                        });
-                                    const match = chips.find(c => c.innerText.trim().toLowerCase() === wordText.toLowerCase());
-                                    return match ? match.getAttribute('data-drag-drop-id') : null;
-                                }""", word)
-                                if not chip_sel:
-                                    logger.warning(f"  Still no chip for '{word}' even with broader search")
-                                    continue
-
-                            # Strategy A: CHIP first, then SLOT (correct for Picture Matching)
-                            chip_loc = frame.locator(f'.drag-drop[data-drag-drop-id="{chip_sel}"]').first
-                            slot_loc = frame.locator(f'[data-pic-slot="{idx}"]').first
-
-                            # Scroll both into view
-                            try:
-                                chip_loc.scroll_into_view_if_needed()
-                                time.sleep(0.15)
-                            except Exception:
-                                pass
-
-                            # Click chip FIRST
-                            chip_loc.click()
-                            time.sleep(0.3)
-
-                            # Scroll slot into view
-                            try:
-                                slot_loc.scroll_into_view_if_needed()
-                                time.sleep(0.15)
-                            except Exception:
-                                pass
-
-                            # Click slot SECOND
-                            slot_loc.click()
-                            time.sleep(0.5)
-
-                            # Verify placement
-                            landed = frame.evaluate(f"""(chipId) => {{
-                                const chip = document.querySelector(`[data-drag-drop-id="${{chipId}}"]`);
-                                if (!chip) return true; // chip consumed = placed
-                                const parent = chip.closest('[data-pic-slot-parent]');
-                                if (parent) {{
-                                    const parentIdx = parseInt(parent.getAttribute('data-pic-slot-parent'), 10);
-                                    return parentIdx === {idx};
-                                }}
-                                // Check if chip left the bank
-                                const inBank = chip.closest('.draggable-container, .exercise-bottom-bar-main, .word-bank');
-                                return !inBank;
-                            }}""", chip_sel)
-
-                            if landed:
-                                logger.info(f"  ✅ Placed '{word}' → slot #{idx+1} (attempt {attempt+1})")
-                                success = True
-                                break
-                            else:
-                                logger.warning(f"  ❌ '{word}' did NOT land in slot #{idx+1} (attempt {attempt+1})")
-
-                                # Strategy B: Try SLOT first then CHIP (reverse order)
-                                try:
-                                    self.page.keyboard.press("Escape")
-                                    time.sleep(0.2)
-                                except Exception:
-                                    pass
-
-                                slot_loc2 = frame.locator(f'[data-pic-slot="{idx}"]')
-                                if slot_loc2.count() > 0:
-                                    slot_loc2.first.click()
-                                    time.sleep(0.3)
-                                    chip_loc2 = frame.locator(f'.drag-drop[data-drag-drop-id="{chip_sel}"]').first
-                                    chip_loc2.click()
-                                    time.sleep(0.5)
-
-                                    landed2 = frame.evaluate(f"""(chipId) => {{
-                                        const chip = document.querySelector(`[data-drag-drop-id="${{chipId}}"]`);
-                                        if (!chip) return true;
-                                        const inBank = chip.closest('.draggable-container, .exercise-bottom-bar-main, .word-bank');
-                                        return !inBank;
-                                    }}""", chip_sel)
-
-                                    if landed2:
-                                        logger.info(f"  ✅ Placed '{word}' → slot #{idx+1} (reverse click, attempt {attempt+1})")
-                                        success = True
-                                        break
-
-                                # Strategy C: Real mouse drag
-                                try:
-                                    self.page.keyboard.press("Escape")
-                                    time.sleep(0.15)
-                                    chip_loc3 = frame.locator(f'.drag-drop[data-drag-drop-id="{chip_sel}"]').first
-                                    slot_loc3 = frame.locator(f'[data-pic-slot="{idx}"]')
-                                    if slot_loc3.count() > 0:
-                                        chip_loc3.scroll_into_view_if_needed()
-                                        src = chip_loc3.bounding_box()
-                                        dst = slot_loc3.first.bounding_box()
-                                        if src and dst:
-                                            sx = src["x"] + src["width"] / 2
-                                            sy = src["y"] + src["height"] / 2
-                                            dx = dst["x"] + dst["width"] / 2
-                                            dy = dst["y"] + dst["height"] / 2
-                                            mouse = self.page.mouse
-                                            mouse.move(sx, sy)
-                                            mouse.down()
-                                            mouse.move(sx + 5, sy + 5, steps=3)
-                                            mouse.move((sx+dx)/2, (sy+dy)/2, steps=10)
-                                            mouse.move(dx, dy, steps=10)
-                                            mouse.move(dx, dy, steps=2)
-                                            mouse.up()
-                                            time.sleep(0.4)
-                                            logger.info(f"  Attempted mouse drag for '{word}' → slot #{idx+1}")
-                                except Exception as drag_e:
-                                    logger.debug(f"  Drag fallback error: {drag_e}")
-
-                        except Exception as e:
-                            logger.debug(f"  place_all attempt {attempt+1} error: {e}")
-                            time.sleep(0.3)
-
-                    if success:
-                        placed += 1
-                    else:
-                        logger.warning(f"  ⚠️ Failed to place '{word}' in slot #{idx+1} after all attempts")
-
-                if placed > 0:
-                    return placed
-
-            except Exception as e:
-                logger.debug(f"place_all_picture_words frame error: {e}")
-
-        return placed
 
     def fill_text_inputs(self, answers: list) -> bool:
         """Fills text input fields across frames with human-like typing delay."""
