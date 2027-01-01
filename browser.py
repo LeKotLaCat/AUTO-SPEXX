@@ -119,6 +119,8 @@ class SpeexxBrowser:
             # Ignore static assets for clean API logging
             if not url.lower().endswith((".png", ".jpg", ".jpeg", ".svg", ".gif", ".css", ".woff", ".woff2", ".ttf")):
                 if res_type in ["xhr", "fetch", "document"] or any(k in url.lower() for k in ["api", "tracking", "result", "exercise", "packet", "article", "scorm", "solution", "correct"]):
+                    if post_data and "/login" in urlsplit(url).path:
+                        post_data = "[login form hidden]"
                     post_info = f" | Payload: {post_data[:500]}" if post_data else ""
                     logger.info(f"🌐 [NETWORK REQUEST] {method} ({res_type}) {url}{post_info}")
         except Exception:
